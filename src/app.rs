@@ -595,6 +595,10 @@ pub struct App {
     /// Saved workspace awaiting the human's restore / start-fresh answer.
     /// Kept in every save until then, so detaching first loses nothing.
     pub pending_restore: Option<Saved>,
+    /// Saved agents skipped during restore (folder missing or failed to start),
+    /// kept in snapshots so the next save doesn't forget them before their
+    /// folder comes back.
+    unrestored: Vec<SavedAgent>,
     /// While a close dialog is open: what its agents' worktrees came to.
     pub close_check: Option<CloseCheck>,
     next_check: u64,
@@ -714,6 +718,7 @@ impl App {
             codex_hint: false,
             out,
             pending_restore: state::load(),
+            unrestored: Vec::new(),
             close_check: None,
             next_check: 0,
             dialog_hidden: std::cell::Cell::new(false),
@@ -870,6 +875,7 @@ impl App {
             agents.extend(p.agents.iter().cloned());
             grid |= p.grid;
         }
+        agents.extend(self.unrestored.iter().cloned());
         Saved { grid, ..Saved::new(focus, agents) }
     }
 
@@ -954,9 +960,11 @@ impl App {
         for (i, s) in saved.agents.into_iter().enumerate() {
             let Some(kind) = Kind::from_label(&s.kind) else { continue };
             if !s.cwd.is_dir() {
-                skipped.push(s.name);
+                skipped.push(s.name.clone());
+                self.unrestored.push(s);
                 continue;
             }
+            let orig = s.clone();
             let pinned = s.pinned;
             let family = s.family.clone();
             let inherited: crate::usage::Spend = s.inherited.into_iter().collect();
@@ -987,10 +995,10 @@ impl App {
             } else {
                 jobs.push((clone_spec(&spec), spec));
             }
-            notes.push((i, pinned, parked, resumes, inherited, family));
+            notes.push((i, pinned, parked, resumes, inherited, family, orig));
         }
         let started = self.start_all(jobs);
-        for ((i, pinned, parked, resumes, inherited, family), res) in notes.into_iter().zip(started) {
+        for ((i, pinned, parked, resumes, inherited, family, orig), res) in notes.into_iter().zip(started) {
             match res {
                 Ok(id) => {
                     restored += 1;
@@ -1013,7 +1021,10 @@ impl App {
                         focus = Some(at);
                     }
                 }
-                Err(e) => self.toast(format!("could not restore: {e}"), ToastKind::Bad),
+                Err(e) => {
+                    self.unrestored.push(orig);
+                    self.toast(format!("could not restore: {e}"), ToastKind::Bad);
+                }
             }
         }
         if let Some(f) = focus {
@@ -1051,7 +1062,11 @@ impl App {
         if self.holders_unseen() {
             return;
         }
-        let open = self.agents.iter().map(|a| self.specs.get(&a.id).map_or(a.cwd.clone(), |s| s.cwd.clone()));
+        let open = self
+            .agents
+            .iter()
+            .map(|a| self.specs.get(&a.id).map_or(a.cwd.clone(), |s| s.cwd.clone()))
+            .chain(self.unrestored.iter().map(|s| s.cwd.clone()));
         crate::worktree::keep_only(open.collect::<Vec<_>>());
     }
 
@@ -7558,6 +7573,46 @@ mod tests {
         assert!(app.snapshot().grid);
         app.view = View::Focus;
         assert!(!app.snapshot().grid, "and forgotten once it's off");
+        for a in &app.agents {
+            a.shutdown();
+        }
+    }
+
+    #[test]
+    fn skipped_agents_during_restore_stay_in_snapshot() {
+        let mut app = test_app();
+        let gone = std::env::temp_dir().join(format!("trix-missing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&gone);
+        let ext = SavedAgent {
+            kind: "claude".into(),
+            name: "ext".into(),
+            cwd: gone.clone(),
+            command: Some("--model claude-opus-5-5".into()),
+            session: Some("11111111-2222-4333-8444-555555555555".into()),
+            pinned: true,
+            inherited: Vec::new(),
+            family: None,
+        };
+        let ok = SavedAgent {
+            kind: "shell".into(),
+            name: "ok".into(),
+            cwd: std::env::temp_dir(),
+            command: None,
+            session: None,
+            pinned: false,
+            inherited: Vec::new(),
+            family: None,
+        };
+        app.pending_restore = Some(crate::state::Saved::new(0, vec![ok, ext.clone()]));
+        app.config.workspace.restore = crate::config::Restore::Always;
+        app.on_attach(PathBuf::from("/"));
+
+        assert_eq!(app.agents.len(), 1);
+        assert!(app.toast.as_ref().is_some_and(|t| t.text.contains("skipped ext (folder gone)")));
+        let snap = app.snapshot();
+        assert_eq!(snap.agents.len(), 2, "the skipped agent must not be dropped from the next save");
+        let kept = snap.agents.iter().find(|a| a.name == "ext").expect("ext still saved");
+        assert_eq!((&kept.cwd, &kept.command, &kept.session, kept.pinned), (&ext.cwd, &ext.command, &ext.session, true));
         for a in &app.agents {
             a.shutdown();
         }
