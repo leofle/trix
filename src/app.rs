@@ -4441,6 +4441,20 @@ pub fn make_worktree(dir: &Path, name: &str) -> anyhow::Result<(PathBuf, String,
     make_worktree_at(dir, name, None)
 }
 
+/// True only when `path` is a live linked git worktree whose toplevel is
+/// `path` itself — not a plain leftover folder (where git would walk up to
+/// the main checkout) and not a folder with a broken `.git` file.
+fn is_git_worktree(path: &Path) -> bool {
+    if !path.join(".git").is_file() {
+        return false;
+    }
+    let Some(top) = git(path, &["rev-parse", "--show-toplevel"]) else {
+        return false;
+    };
+    let top = Path::new(&top);
+    top == path || top.canonicalize().ok() == path.canonicalize().ok()
+}
+
 /// `make_worktree`, a new branch starting at `base` (a commit) rather than
 /// the main checkout's HEAD.
 fn make_worktree_at(dir: &Path, name: &str, base: Option<&str>) -> anyhow::Result<(PathBuf, String, bool)> {
@@ -4455,7 +4469,10 @@ fn make_worktree_at(dir: &Path, name: &str, base: Option<&str>) -> anyhow::Resul
     let name = &worktree_name(name);
     let branch = format!("trix/{name}");
     if path.exists() {
-        return Ok((path, branch, true));
+        if is_git_worktree(&path) {
+            return Ok((path, branch, true));
+        }
+        anyhow::bail!("worktree: {} exists but is not a git worktree — remove it or pick another name", path.display());
     }
     let has_branch = git(&root, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).is_some();
     let p = path.display().to_string();
@@ -6554,6 +6571,22 @@ mod tests {
         assert!(entry.contains(&format!("locked {}", crate::worktree::LOCK_REASON)), "{entry}");
         let (_, _, reused) = make_worktree(&dir, "w").unwrap();
         assert!(reused);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn make_worktree_refuses_a_plain_or_broken_leftover_folder() {
+        let dir = repo_with_setup("leftover");
+        let stale = worktree_path(&dir, "w");
+        std::fs::create_dir_all(stale.join(".cache")).unwrap();
+        let err = make_worktree(&dir, "w").unwrap_err().to_string();
+        assert!(err.contains("not a git worktree"), "{err}");
+
+        // A dead .git pointer from a half-removed worktree is refused too.
+        std::fs::write(stale.join(".git"), "gitdir: /nonexistent/worktree\n").unwrap();
+        let err = make_worktree(&dir, "w").unwrap_err().to_string();
+        assert!(err.contains("not a git worktree"), "{err}");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
