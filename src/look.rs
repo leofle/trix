@@ -4,9 +4,10 @@
 //! It is looked up every few seconds for every folder, so what it costs is
 //! mostly git processes started to hear that nothing changed. git answers for
 //! the folder, the repository it is in and its branch in one process (`WHERE`);
-//! the diff and the untracked files take one each. Whatever that doesn't say
-//! plainly, `whole` asks for as it was always asked: nothing here reads
-//! git's files or takes its word for anything but what it printed.
+//! the diff and the untracked files take one each. Nothing here reads git's
+//! files, but `WHERE` is three answers in one print, and telling them apart is
+//! ours to get right (see `known`). What isn't exactly that print is for
+//! `whole`, which asks for each by itself, as it was always asked.
 //!
 //! Nothing here ever writes the index, or a submodule's (see `DIFF_STAT`).
 
@@ -31,9 +32,11 @@ pub const DIFF_STAT: &[&str] = &["--no-optional-locks", "diff-index", "-M", "--s
 /// review shows them. Read-only too.
 const UNTRACKED: &[&str] = &["ls-files", "--others", "--exclude-standard", "-z"];
 
-/// A folder in a repository's work tree, the work tree's top, and what its
-/// HEAD is: "true", the top, and a full ref name or (detached) "HEAD".
-const WHERE: &[&str] = &["rev-parse", "--is-inside-work-tree", "--show-toplevel", "--symbolic-full-name", "HEAD"];
+/// A folder in a repository's work tree, what its HEAD is, and the work tree's
+/// top: "true", a full ref name or (detached) "HEAD", and a path. In that order:
+/// git leaves HEAD's line out, and succeeds, if another ref has that name too,
+/// and a path starts with a slash, so it's never taken for what HEAD is.
+const WHERE: &[&str] = &["rev-parse", "--is-inside-work-tree", "--symbolic-full-name", "HEAD", "--show-toplevel"];
 
 /// How much of the untracked files is read for their lines on each look (it
 /// comes every few seconds); past that they're counted, not read.
@@ -69,11 +72,11 @@ pub fn look(dir: &Path) -> GitInfo {
     }
 }
 
-/// The look `WHERE` printed enough for, if it printed what's expected.
+/// The look `WHERE` printed enough for, if it printed what's expected: its
+/// three lines and no more. A top with a line end in it is for `whole`.
 fn known(dir: &Path, out: &str) -> Option<GitInfo> {
-    // The top may hold anything, a line end too: the first and the last line
-    // are the ones that mean something else.
-    let (top, head) = out.strip_prefix("true\n")?.trim_end_matches('\n').rsplit_once('\n')?;
+    let mut lines = out.strip_suffix('\n')?.split('\n');
+    let (Some("true"), Some(head), Some(top), None) = (lines.next(), lines.next(), lines.next(), lines.next()) else { return None };
     // As `git` takes it off, so as `whole` would.
     let (top, branch) = (top.trim(), head.strip_prefix("refs/heads/").map(str::trim));
     let branch = match branch {
@@ -610,6 +613,34 @@ mod tests {
         lab.repo("r ");
         lab.write("r /new.txt", "x\n");
         same(&lab.at("r "), "a folder whose name ends in a space");
+    }
+
+    /// A folder's name may hold a line end, and git prints it as it is. With
+    /// another ref named HEAD it can't tell which one is meant: it prints no
+    /// line for HEAD and calls that a success, so what's after the line end in
+    /// the folder's name comes where HEAD's line would be.
+    #[test]
+    fn a_folders_name_is_never_read_as_its_branch() {
+        let lab = Lab::new("lines");
+        let refs = [None, Some("refs/tags/HEAD"), Some("refs/heads/HEAD"), Some("refs/HEAD"), Some("refs/remotes/HEAD"), Some("refs/remotes/HEAD/HEAD")];
+        for (n, named) in refs.into_iter().enumerate() {
+            for name in ["plain", "x\nHEAD", "x\nrefs/heads/y", "x\ny\nHEAD", "x\nHEAD\nrefs/heads/y", "x\n", "HEAD", "x\nrefs/heads", "x\ntrue"] {
+                for detached in [false, true] {
+                    let dir = format!("{n}{detached}/{name}");
+                    lab.repo(&dir);
+                    lab.write(&format!("{dir}/new.txt"), "x\n");
+                    assert!(named.is_none_or(|r| lab.git(&dir, &["update-ref", r, "HEAD"])));
+                    assert!(!detached || lab.git(&dir, &["checkout", "-q", "--detach"]));
+                    let top = lab.at(&dir);
+                    let (branch, diff) = same(&top, &format!("{dir:?} with {named:?}"));
+                    same(&top.join("in"), &format!("{dir:?} with {named:?}, from a folder in it"));
+                    if name != "x\n" {
+                        assert_eq!(diff, Some((1, 1, 0)), "{dir:?} with {named:?}");
+                    }
+                    assert!(detached || branch.as_deref() == Some("main"), "{dir:?} with {named:?}");
+                }
+            }
+        }
     }
 
     /// git's error is no diff, not an empty one.
