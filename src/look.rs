@@ -2,13 +2,13 @@
 //! against HEAD.
 //!
 //! It is looked up every few seconds for every folder, so what it costs is
-//! mostly git processes started to hear that nothing changed. `whole` asks git
-//! for each piece: four of them. `quick` finds the repository and reads the
-//! branch from its files, and asks git only for what takes git: two. Nothing is
-//! remembered from one look to the next, and wherever only git can tell (a
-//! detached HEAD, a reftable, a `core.worktree`, anything odd) it's `whole`.
+//! mostly git processes started to hear that nothing changed. git answers for
+//! the folder, the repository it is in and its branch in one process (`WHERE`);
+//! the diff and the untracked files take one each. Whatever that doesn't say
+//! plainly, `whole` asks for as it was always asked: nothing here reads
+//! git's files or takes its word for anything but what it printed.
 //!
-//! Nothing here ever writes the index (see `DIFF_STAT`).
+//! Nothing here ever writes the index, or a submodule's (see `DIFF_STAT`).
 
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -21,21 +21,23 @@ type Diff = (u32, u32, u32);
 /// too), but read-only. `git diff` rewrites the index whenever files were
 /// touched, so every few seconds it would hold `index.lock`, and an agent's
 /// own `git add` or `git commit` landing then fails with "index.lock: File
-/// exists". `GIT_OPTIONAL_LOCKS=0` doesn't stop it (git 2.56); plumbing
-/// never writes the index.
-pub const DIFF_STAT: &[&str] = &["diff-index", "-M", "--shortstat", "HEAD"];
+/// exists". `GIT_OPTIONAL_LOCKS=0` doesn't stop `git diff` (git 2.56); plumbing
+/// never writes the index of its own repository. But it runs `git status` in
+/// each submodule, which refreshes the submodule's index unless told not to:
+/// hence the flag, which sets that variable for what it runs.
+pub const DIFF_STAT: &[&str] = &["--no-optional-locks", "diff-index", "-M", "--shortstat", "HEAD"];
 
 /// The files git doesn't track yet, which `DIFF_STAT` never counts though the
-/// review shows them: the whole repository's, named from the folder it's asked
-/// in. Read-only too.
-const UNTRACKED: &[&str] = &["ls-files", "--others", "--exclude-standard", "-z", ":/"];
+/// review shows them. Read-only too.
+const UNTRACKED: &[&str] = &["ls-files", "--others", "--exclude-standard", "-z"];
+
+/// A folder in a repository's work tree, the work tree's top, and what its
+/// HEAD is: "true", the top, and a full ref name or (detached) "HEAD".
+const WHERE: &[&str] = &["rev-parse", "--is-inside-work-tree", "--show-toplevel", "--symbolic-full-name", "HEAD"];
 
 /// How much of the untracked files is read for their lines on each look (it
 /// comes every few seconds); past that they're counted, not read.
 const UNTRACKED_READ: u64 = 4 << 20;
-
-/// Variables that make git look somewhere else, or `:/` a name to it.
-const ELSEWHERE: [&str; 4] = ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_LITERAL_PATHSPECS"];
 
 #[cfg(test)]
 thread_local! {
@@ -43,49 +45,70 @@ thread_local! {
     static RUNS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
-fn output(dir: &Path, args: &[&str]) -> Option<String> {
+/// Run git in `dir`: whether it succeeded, and what it printed.
+fn run(dir: &Path, args: &[&str]) -> Option<(bool, String)> {
     #[cfg(test)]
     RUNS.with(|n| n.set(n.get() + 1));
     let out = Command::new("git").arg("-C").arg(dir).args(args).stderr(Stdio::null()).output().ok()?;
-    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    Some((out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned()))
 }
 
+/// What git prints in `dir`, if it succeeds.
 pub fn git(dir: &Path, args: &[&str]) -> Option<String> {
-    output(dir, args).map(|s| s.trim().to_string())
+    run(dir, args).and_then(|(ok, out)| ok.then(|| out.trim().to_string()))
 }
 
 /// What `dir`'s card shows.
 pub fn look(dir: &Path) -> GitInfo {
-    quick(dir, |v| std::env::var_os(v).is_some()).unwrap_or_else(|| whole(dir))
+    match run(dir, WHERE) {
+        // No git, or it says this is no repository.
+        None => (None, None),
+        Some((false, out)) if out.is_empty() => (None, None),
+        Some((true, out)) => known(dir, &out).unwrap_or_else(|| whole(dir)),
+        Some((false, _)) => whole(dir),
+    }
 }
 
-/// All of it from git.
+/// The look `WHERE` printed enough for, if it printed what's expected.
+fn known(dir: &Path, out: &str) -> Option<GitInfo> {
+    // The top may hold anything, a line end too: the first and the last line
+    // are the ones that mean something else.
+    let (top, head) = out.strip_prefix("true\n")?.trim_end_matches('\n').rsplit_once('\n')?;
+    // As `git` takes it off, so as `whole` would.
+    let (top, branch) = (top.trim(), head.strip_prefix("refs/heads/").map(str::trim));
+    let branch = match branch {
+        Some(b) if !b.is_empty() => b.to_string(),
+        // HEAD is at a commit: its short name.
+        None if head == "HEAD" => git(dir, &["rev-parse", "--short", "HEAD"])?,
+        _ => return None,
+    };
+    (!top.is_empty()).then(|| (Some(branch), diff_of(Path::new(top))))
+}
+
+/// All of it from git, each asked for by itself, as it was before `WHERE`.
 fn whole(dir: &Path) -> GitInfo {
     let branch = git(dir, &["branch", "--show-current"]).filter(|b| !b.is_empty()).or_else(|| git(dir, &["rev-parse", "--short", "HEAD"]));
-    let top = branch.as_ref().and_then(|_| git(dir, &["rev-parse", "--show-toplevel"]));
-    let diff = top.and_then(|top| diff_of(Path::new(&top)));
+    let diff = branch.as_ref().and_then(|_| {
+        let top = git(dir, &["rev-parse", "--show-toplevel"])?;
+        diff_of(Path::new(&top))
+    });
     (branch, diff)
 }
 
-/// The same, or None when only git can say. `set` tells which environment
-/// variables are.
-fn quick(dir: &Path, set: impl Fn(&str) -> bool) -> Option<GitInfo> {
-    if ELSEWHERE.iter().any(|v| set(v)) {
+/// What an agent's card shows for the repository whose work tree is at `top`:
+/// files changed, lines added, lines removed, against HEAD, untracked files as
+/// the review has them. With no HEAD yet (a fresh repository), only untracked
+/// files.
+fn diff_of(top: &Path) -> Option<Diff> {
+    let (mut files, mut added, removed) = git(top, DIFF_STAT).map(|s| parse_shortstat(&s)).unwrap_or_default();
+    let mut budget = UNTRACKED_READ;
+    let (ok, others) = run(top, UNTRACKED)?;
+    if !ok {
         return None;
     }
-    let Some(branch) = branch_of(dir)? else { return Some((None, None)) };
-    Some((Some(branch), Some(diff_of(dir)?)))
-}
-
-/// What an agent's card shows for the repository `dir` is in: files changed,
-/// lines added, lines removed, against HEAD, untracked files as the review
-/// has them. With no HEAD yet (a fresh repository), only untracked files.
-fn diff_of(dir: &Path) -> Option<Diff> {
-    let (mut files, mut added, removed) = git(dir, DIFF_STAT).map(|s| parse_shortstat(&s)).unwrap_or_default();
-    let mut budget = UNTRACKED_READ;
-    for path in output(dir, UNTRACKED)?.split('\0').filter(|p| !p.is_empty()) {
+    for path in others.split('\0').filter(|p| !p.is_empty()) {
         files += 1;
-        let full = dir.join(path);
+        let full = top.join(path);
         let len = std::fs::metadata(&full).map_or(0, |m| m.len());
         if len <= budget {
             budget -= len;
@@ -109,86 +132,6 @@ pub fn parse_shortstat(s: &str) -> Diff {
         }
     }
     r
-}
-
-/// The branch of the repository `dir` is in, read from its files: None when
-/// only git can say, Some(None) when it's in none.
-fn branch_of(dir: &Path) -> Option<Option<String>> {
-    // git goes by the real path, so a link's parents aren't its own.
-    let dir = dir.canonicalize().ok()?;
-    for top in dir.ancestors() {
-        match read(&top.join(".git"))? {
-            // The inside of a `.git`, or a bare repository.
-            Found::Nothing if !matches!(read(&top.join("HEAD"))?, Found::Nothing) => return None,
-            Found::Nothing => {}
-            Found::Dir => return head_of(&top.join(".git")).map(Some),
-            // A worktree's or a submodule's.
-            Found::Text(at) => return head_of(&top.join(at.strip_prefix("gitdir: ")?)).map(Some),
-        }
-    }
-    Some(None)
-}
-
-/// The branch HEAD is on, in the repository (or the worktree's part of it) at
-/// `git`: None when only git can say, which may not even take it for one.
-fn head_of(git: &Path) -> Option<String> {
-    let common = match read(&git.join("commondir"))? {
-        Found::Nothing => git.to_path_buf(),
-        Found::Text(at) => git.join(at),
-        Found::Dir => return None,
-    };
-    // Without these it's none, and git looks further up.
-    if !common.join("objects").is_dir() || !common.join("refs").is_dir() {
-        return None;
-    }
-    // Its files may be elsewhere (`core.worktree`), and `dir` outside them.
-    let moves = |line: &str| {
-        let line = line.trim_start();
-        let key = if line.starts_with('[') { line.split_once(']').map_or("", |(_, k)| k) } else { line };
-        key.split('=').next().is_some_and(|k| k.trim().eq_ignore_ascii_case("worktree"))
-    };
-    for config in [common.join("config"), git.join("config.worktree")] {
-        if matches!(read(&config)?, Found::Text(c) if c.lines().any(moves)) {
-            return None;
-        }
-    }
-    let Found::Text(head) = read(&git.join("HEAD"))? else { return None };
-    let branch = head.strip_prefix("ref: refs/heads/")?;
-    // A name git wouldn't have. `.invalid` is what a reftable's HEAD says, too.
-    let odd = |part: &str| part.is_empty() || part.starts_with('.') || part.ends_with('.') || part.ends_with(".lock");
-    if branch.contains("..") || branch.contains("@{") || branch.contains(|c: char| c.is_control() || " ~^:?*[\\".contains(c)) || branch.split('/').any(odd) {
-        return None;
-    }
-    // A branch can stand for another one, whose name git gives then.
-    match read(&common.join("refs/heads").join(branch))? {
-        Found::Nothing => Some(branch.to_string()),
-        Found::Text(oid) if [40, 64].contains(&oid.len()) && oid.bytes().all(|b| b.is_ascii_hexdigit()) => Some(branch.to_string()),
-        _ => None,
-    }
-}
-
-enum Found {
-    Nothing,
-    Dir,
-    /// A file, without its line end.
-    Text(String),
-}
-
-/// What is at `path`, unless it can't be told, or is a link, or is something
-/// that reading could wait on.
-fn read(path: &Path) -> Option<Found> {
-    let meta = match path.symlink_metadata() {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(Found::Nothing),
-        Err(_) => return None,
-    };
-    if meta.is_dir() {
-        return Some(Found::Dir);
-    }
-    if !meta.is_file() {
-        return None;
-    }
-    Some(Found::Text(std::fs::read_to_string(path).ok()?.trim_end_matches(['\r', '\n']).to_string()))
 }
 
 #[cfg(test)]
@@ -276,8 +219,8 @@ mod tests {
         std::fs::write(dir.join("ignored/out.log"), "1\n2\n3\n4\n").unwrap();
 
         let want = (4, 5, 1);
-        assert_eq!(diff_of(&dir), Some(want), "the edit, new.rs, sub/deep.txt and blob.bin (no lines); not what's ignored");
-        assert_eq!(diff_of(&dir.join("sub")), Some(want), "the whole repository's, from a folder in it");
+        assert_eq!(look(&dir).1, Some(want), "the edit, new.rs, sub/deep.txt and blob.bin (no lines); not what's ignored");
+        assert_eq!(look(&dir.join("sub")).1, Some(want), "the whole repository's, from a folder in it");
         let (files, _) = crate::review::load(&dir).unwrap();
         let review = files.iter().fold((files.len() as u32, 0, 0), |(n, a, r), f| (n, a + f.added, r + f.removed));
         assert_eq!(review, want, "what the review shows");
@@ -334,7 +277,8 @@ mod tests {
         (RUNS.with(|n| n.get()) - before, t)
     }
 
-    /// What a look was before there was a `quick` one, as it was written.
+    /// What a look was before it asked git for all of it in one process, as it
+    /// was written: main's own code.
     /// (But for the trim that cost the first file's name a leading space.)
     fn before(dir: &Path) -> GitInfo {
         let run = |dir: &Path, args: &[&str]| {
@@ -377,25 +321,73 @@ mod tests {
         std::fs::create_dir_all(lab.at("plain/in")).unwrap();
         // The temp folder could be in a repository: then it isn't none.
         if before(&lab.at("plain/in")) == (None, None) {
-            assert_eq!(runs(|| look(&lab.at("plain/in"))), (0, (None, None)), "no repository");
+            assert_eq!(runs(|| look(&lab.at("plain/in"))), (1, (None, None)), "no repository: git says so");
         }
         lab.repo("r");
         let r = lab.at("r");
         let main = |diff| (Some("main".to_string()), Some(diff));
         assert_eq!(runs(|| whole(&r)).0, 4, "what it was");
-        assert!(ELSEWHERE.iter().all(|v| quick(&r, |set| set == *v).is_none()) && quick(&r, |_| false).is_some(), "git is told to look elsewhere");
-        assert_eq!(runs(|| look(&r)), (2, main((0, 0, 0))), "nothing changed");
-        assert_eq!(runs(|| look(&lab.at("r/in"))), (2, main((0, 0, 0))), "from a folder in it");
+        assert_eq!(runs(|| look(&r)), (3, main((0, 0, 0))), "nothing changed");
+        assert_eq!(runs(|| look(&lab.at("r/in"))), (3, main((0, 0, 0))), "from a folder in it");
         lab.write("r/new.txt", "x\n");
         lab.write("r/a.txt", "1\n");
-        assert_eq!(runs(|| look(&r)), (2, main((2, 1, 2))), "an edit and a new file");
-        assert_eq!(runs(|| look(&lab.at("r/in"))), (2, main((2, 1, 2))), "and from a folder in it");
+        assert_eq!(runs(|| look(&r)), (3, main((2, 1, 2))), "an edit and a new file");
+        assert_eq!(runs(|| look(&lab.at("r/in"))), (3, main((2, 1, 2))), "and from a folder in it");
         assert!(lab.git("r", &["worktree", "add", "-q", "../w", "-b", "worktree=x"]));
-        assert_eq!(runs(|| look(&lab.at("w"))).0, 2, "a worktree is a folder like any other");
+        assert_eq!(runs(|| look(&lab.at("w"))).0, 3, "a worktree is a folder like any other");
         assert!(lab.git("r", &["config", "extensions.worktreeConfig", "true"]) && lab.git("r", &["config", "branch.worktree.remote", "x"]));
-        assert_eq!(runs(|| look(&lab.at("w"))).0, 2, "a config that only speaks of worktrees");
+        assert_eq!(runs(|| look(&lab.at("w"))).0, 3, "a config that only speaks of worktrees");
         assert!(lab.git("r", &["checkout", "-qf", "--detach"]));
-        assert_eq!(runs(|| look(&r)).0, 5, "detached: its commit's short name is git's to say");
+        assert_eq!(runs(|| look(&r)).0, 4, "detached: its commit's short name is git's to say");
+    }
+
+    /// The look a child process makes, with variables of its own: the ones a
+    /// git hook or an agent's shell may have left.
+    #[test]
+    fn a_look_under_a_variable_is_as_before() {
+        let Some(dir) = std::env::var_os("TRIX_TEST_LOOK_DIR") else { return };
+        let dir = Path::new(&dir);
+        assert_eq!(look(dir), before(dir));
+    }
+
+    #[test]
+    fn a_look_agrees_whatever_the_environment() {
+        let lab = Lab::new("env");
+        lab.repo("r");
+        lab.write("r/a.txt", "changed\n");
+        lab.write("r/u.txt", "x\n");
+        lab.repo("other");
+        lab.write("other/new.txt", "x\n");
+        std::fs::create_dir_all(lab.at("plain")).unwrap();
+        let there = |p: &str| lab.at(p).display().to_string();
+        let sets: Vec<(&str, String)> = vec![
+            ("GIT_LITERAL_PATHSPECS", "1".into()),
+            ("GIT_GLOB_PATHSPECS", "1".into()),
+            ("GIT_NOGLOB_PATHSPECS", "1".into()),
+            ("GIT_ICASE_PATHSPECS", "1".into()),
+            ("GIT_DIR", there("other/.git")),
+            ("GIT_WORK_TREE", there("other")),
+            ("GIT_COMMON_DIR", there("other/.git")),
+            ("GIT_OBJECT_DIRECTORY", there("other/.git/objects")),
+            ("GIT_INDEX_FILE", there("other/.git/index")),
+            ("GIT_REFERENCE_BACKEND", format!("files://{}", there("other/.git"))),
+            ("GIT_CEILING_DIRECTORIES", there("r")),
+            ("GIT_DISCOVERY_ACROSS_FILESYSTEM", "1".into()),
+            ("GIT_CONFIG_GLOBAL", "/dev/null".into()),
+            ("GIT_OPTIONAL_LOCKS", "1".into()),
+        ];
+        for (var, value) in sets {
+            for sub in ["r", "r/in", "other", "plain"] {
+                let dir = lab.at(sub);
+                let out = Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "look::tests::a_look_under_a_variable_is_as_before", "--test-threads=1"])
+                    .env(var, &value)
+                    .env("TRIX_TEST_LOOK_DIR", &dir)
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "{var}={value} at {sub}: {}", String::from_utf8_lossy(&out.stdout));
+            }
+        }
     }
 
     #[test]
@@ -438,7 +430,7 @@ mod tests {
     #[test]
     fn a_folder_starts_and_stops_being_a_repository() {
         let lab = Lab::new("comes");
-                let (out, inner) = (lab.at("r"), lab.at("r/in"));
+        let (out, inner) = (lab.at("r"), lab.at("r/in"));
         std::fs::create_dir_all(&inner).unwrap();
         same(&inner, "no repository");
         lab.repo("r");
@@ -506,7 +498,7 @@ mod tests {
     #[test]
     fn the_branch_is_what_git_calls_it() {
         let lab = Lab::new("branch");
-                let r = lab.at("r");
+        let r = lab.at("r");
         std::fs::create_dir_all(&r).unwrap();
         assert!(lab.git("r", &["init", "-q", "-b", "first"]));
         assert_eq!(same(&r, "no HEAD yet"), (Some("first".into()), Some((0, 0, 0))));
@@ -561,38 +553,35 @@ mod tests {
         }
     }
 
-    /// Reading a pipe would wait for a writer that never comes, and the
-    /// watcher with it.
+    /// A branch name that ends in space git takes for part of it, and a folder
+    /// that does: `trim` takes it off, as before.
     #[test]
-    fn a_pipe_where_git_would_be_never_holds_up_a_look() {
-        let lab = Lab::new("pipe");
-        for at in [".git", "HEAD", ".git/HEAD", ".git/config", ".git/commondir", ".git/refs/heads/main"] {
-            let dir = lab.at("p").join(at.replace('/', "-"));
-            lab.write(&format!("p/{}/.git/objects/x", at.replace('/', "-")), "");
-            let pipe = dir.join(at);
-            if !at.starts_with(".git/") {
-                std::fs::remove_dir_all(dir.join(".git")).unwrap();
-            } else {
-                std::fs::create_dir_all(dir.join(".git/refs/heads")).unwrap();
-                std::fs::write(dir.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
-            }
-            let _ = std::fs::remove_file(&pipe);
-            if !Command::new("mkfifo").arg(&pipe).status().is_ok_and(|s| s.success()) {
-                eprintln!("no mkfifo here");
-                return;
-            }
-            let (tx, rx) = std::sync::mpsc::channel();
-            let d = dir.clone();
-            std::thread::spawn(move || tx.send(quick(&d, |_| false)));
-            assert!(rx.recv_timeout(Duration::from_secs(10)).is_ok(), "{at} is a pipe, and the look waits on it");
+    fn unicode_space_is_taken_off_as_before() {
+        let lab = Lab::new("space");
+        lab.repo("r");
+        for name in ["a\u{a0}", "\u{2003}b", "\u{a0}c\u{a0}"] {
+            assert!(lab.git("r", &["branch", name]) && lab.git("r", &["symbolic-ref", "HEAD", &format!("refs/heads/{name}")]));
+            assert_eq!(same(&lab.at("r"), name).0.as_deref(), Some(name.trim()), "{name:?}");
         }
+        lab.repo("r ");
+        lab.write("r /new.txt", "x\n");
+        same(&lab.at("r "), "a folder whose name ends in a space");
+    }
+
+    /// git's error is no diff, not an empty one.
+    #[test]
+    fn an_index_git_cannot_read_has_no_diff() {
+        let lab = Lab::new("index-bad");
+        lab.repo("r");
+        std::fs::write(lab.at("r/.git/index"), "not an index").unwrap();
+        assert_eq!(same(&lab.at("r"), "a corrupt index").1, None);
     }
 
     #[test]
     fn a_file_git_cannot_get_at_counts_as_it_did() {
         use std::os::unix::fs::PermissionsExt;
         let lab = Lab::new("shut");
-                lab.repo("r");
+        lab.repo("r");
         let (r, inside) = (lab.at("r"), lab.at("r/in"));
         same(&r, "open");
         for mode in [0o644, 0o000, 0o311] {
@@ -607,7 +596,7 @@ mod tests {
     #[test]
     fn a_submodule_counts_as_git_counts_it() {
         let lab = Lab::new("sub");
-                lab.repo("s");
+        lab.repo("s");
         lab.repo("r");
         let r = lab.at("r");
         if !lab.git("r", &["submodule", "add", "-q", "../s", "sub"]) {
@@ -636,7 +625,7 @@ mod tests {
         let steps: u32 = std::env::var("TRIX_TEST_LOOKS").ok().and_then(|n| n.parse().ok()).unwrap_or(60);
         let lab = Lab::new("any");
         lab.repo("r");
-                let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
         let mut pick = |n: u64| {
             seed ^= seed << 13;
             seed ^= seed >> 7;
