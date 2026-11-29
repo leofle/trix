@@ -371,6 +371,9 @@ pub struct Agent {
     /// permission prompt comes as a notification with no tool in it, so
     /// this says what the approval is for.
     pending_tool: Option<String>,
+    /// The tool waiting on approval while `state == State::Blocked`, so a
+    /// different tool's `PostToolUse` doesn't clear a prompt still on screen.
+    blocked_tool: Option<String>,
     /// A clone's: the conversation it was forked from. Its `session` is
     /// that one until the agent reports its own, and isn't its to save
     /// meanwhile: resumed, it would go on in the original's conversation.
@@ -1144,6 +1147,7 @@ impl Agent {
             installing: None,
             amp_welcome_at: None,
             pending_tool: None,
+            blocked_tool: None,
             forked_from: None,
             family: None,
             inherited: Default::default(),
@@ -1245,6 +1249,9 @@ impl Agent {
         // Done: a prompt sent mid-turn waits for that turn to end first.
         if !matches!(s, State::Idle | State::Done) {
             self.prompted = None;
+        }
+        if s != State::Blocked {
+            self.blocked_tool = None;
         }
         match s {
             State::Working => {
@@ -1401,8 +1408,12 @@ impl Agent {
                 self.turn_seen = true;
                 self.tools_used += 1;
                 if tool == "AskUserQuestion" {
+                    self.blocked_tool = Some(tool);
                     self.activity = msg.detail.clone().unwrap_or_else(|| "has a question".into());
                     return self.set_state(State::Blocked, focused);
+                }
+                if self.state == State::Blocked && self.screen_question() {
+                    return None;
                 }
                 self.activity = described(&msg.detail);
                 self.pending_tool = Some(self.activity.clone());
@@ -1411,12 +1422,17 @@ impl Agent {
             "PostToolUse" => {
                 self.pending_tool = None;
                 if self.state == State::Blocked {
+                    let same = !tool.is_empty() && self.blocked_tool.as_deref() == Some(tool.as_str());
+                    if !same && self.screen_question() {
+                        return None;
+                    }
                     self.activity = format!("{tool} ✓");
                 }
                 self.set_state(State::Working, focused)
             }
             // Grok's permission prompt carries a message, not a tool: show it as is.
             "PermissionRequest" if msg.source == "grok" && msg.detail.as_deref().is_some_and(|d| !d.is_empty()) => {
+                self.blocked_tool = (!tool.is_empty()).then_some(tool);
                 self.activity = hooks::one_line(msg.detail.as_deref().unwrap_or_default(), 60);
                 self.set_state(State::Blocked, focused)
             }
@@ -1425,6 +1441,7 @@ impl Agent {
             // what it asks about. Amp's thread says only that it waits on
             // an approval.
             "PermissionRequest" if matches!(msg.source.as_str(), "copilot" | "muse" | "gemini" | "amp") => {
+                self.blocked_tool = (!tool.is_empty()).then_some(tool);
                 self.activity = match (&self.pending_tool, msg.detail.as_deref().filter(|d| !d.is_empty())) {
                     (Some(t), _) => format!("approve {t}"),
                     (None, Some(m)) => hooks::one_line(m, 60),
@@ -1435,10 +1452,12 @@ impl Agent {
             // Claude asks permission to show its own question: the question
             // is what you're being asked.
             "PermissionRequest" if tool == "AskUserQuestion" => {
+                self.blocked_tool = Some(tool);
                 self.activity = msg.detail.clone().unwrap_or_else(|| "has a question".into());
                 self.set_state(State::Blocked, focused)
             }
             "PermissionRequest" => {
+                self.blocked_tool = (!tool.is_empty()).then(|| tool.clone());
                 self.activity = format!("approve {}", described(&msg.detail));
                 self.set_state(State::Blocked, focused)
             }
@@ -1765,6 +1784,10 @@ impl Agent {
     /// agent's prose is on screen too.
     fn screen_kind_prompt(&self) -> bool {
         self.screen_prompts().1
+    }
+
+    fn screen_question(&self) -> bool {
+        if self.kind.prompts_only_on_screen() { self.screen_kind_prompt() } else { self.screen_needs_input() }
     }
 
     fn screen_prompts(&self) -> (bool, bool) {
@@ -3018,6 +3041,30 @@ mod tests {
 
         a.on_hook(&claude("Stop", None, None), false);
         assert_eq!((a.state, a.activity.as_str()), (State::Done, "finished · 2 tools"));
+    }
+
+    #[test]
+    fn tool_hooks_keep_blocked_while_prompt_is_on_screen() {
+        let mut a = test_agent(Kind::Claude);
+        a.on_hook(&claude("UserPromptSubmit", None, None), false);
+        a.on_hook(&claude("PermissionRequest", Some("Bash"), Some("rm -rf dist")), false);
+        show(&a, "Do you want to proceed?\r\n1. Yes\r\n2. No\r\n");
+        redraw(&mut a);
+        assert_eq!((a.state, a.activity.as_str()), (State::Blocked, "approve Bash rm -rf dist"));
+
+        // A parallel tool finishing or starting while the prompt is still up
+        // must not clear Blocked or overwrite the prompt's activity.
+        a.on_hook(&claude("PostToolUse", Some("Read"), None), false);
+        assert_eq!((a.state, a.activity.as_str()), (State::Blocked, "approve Bash rm -rf dist"));
+        a.on_hook(&claude("PreToolUse", Some("Grep"), Some("foo")), false);
+        assert_eq!((a.state, a.activity.as_str()), (State::Blocked, "approve Bash rm -rf dist"));
+
+        // Once the prompt leaves the screen, PostToolUse clears Blocked normally.
+        show(&a, "\x1b[2J\x1b[HRunning command...\r\n");
+        redraw(&mut a);
+        a.on_hook(&claude("PostToolUse", Some("Bash"), None), false);
+        assert_eq!((a.state, a.activity.as_str()), (State::Working, "Bash ✓"));
+        a.shutdown();
     }
 
     #[test]

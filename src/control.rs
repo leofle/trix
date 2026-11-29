@@ -693,7 +693,18 @@ pub fn send_refusal(a: &Agent) -> Option<String> {
         return Some(format!("'{}' is a shell: the prompt would run as a command (--force to type it anyway)", a.name));
     }
     match a.state {
-        State::Idle | State::Working | State::Done => None,
+        State::Idle | State::Working | State::Done => {
+            // The state can lag behind the screen, or a parallel tool's hook
+            // can fire while a permission dialog is still waiting.
+            if a.screen_needs_input() {
+                Some(format!(
+                    "'{}' has a prompt on screen: Enter would answer it — leave it to the human, or --force",
+                    a.name
+                ))
+            } else {
+                None
+            }
+        }
         State::Blocked => Some(format!(
             "'{}' needs you ({}): Enter would answer that prompt — leave it to the human, or --force",
             a.name,
@@ -1697,6 +1708,20 @@ mod tests {
         a.set_state(State::Idle, true);
         a.kind = Kind::Shell;
         assert!(send_refusal(&a).unwrap().contains("shell"));
+        a.shutdown();
+    }
+
+    #[test]
+    fn send_refuses_when_screen_shows_a_prompt() {
+        let mut a = test_agent(Kind::Claude);
+        let mut p: alacritty_terminal::vte::ansi::Processor = Default::default();
+        p.advance(&mut *a.term.lock(), b"Do you want to proceed?\r\n1. Yes\r\n2. No\r\n");
+        a.last_output = Instant::now();
+        for s in [State::Idle, State::Working, State::Done] {
+            a.set_state(s, true);
+            let why = send_refusal(&a).expect("prompt on screen should refuse send");
+            assert!(why.contains("prompt on screen"), "{s:?}: {why}");
+        }
         a.shutdown();
     }
 
