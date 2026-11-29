@@ -18,6 +18,7 @@ use crate::config::Action;
 use crate::folders::{Folders, Tab};
 use crate::hooks::HookMsg;
 use crate::input;
+use crate::look::{GitInfo, git, look};
 use crate::search::{self, Hit};
 use crate::session::{Out, SessionEvent};
 use crate::settings::{Picker, Row, Settings};
@@ -4278,11 +4279,6 @@ pub fn slug(s: &str) -> String {
     if out.is_empty() { "agent".into() } else { out }
 }
 
-fn git(dir: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new("git").arg("-C").arg(dir).args(args).stderr(Stdio::null()).output().ok()?;
-    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
-}
-
 /// `base`, or `base-2`, `base-3`… whichever no agent has yet.
 /// Why a clone's number was passed over.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -4540,9 +4536,6 @@ fn copy_changes(from: &Path, to: &Path) -> Result<(usize, Vec<String>), String> 
     Ok((changed.len() + untracked.len() - skipped.len(), skipped))
 }
 
-/// A folder's branch, and its diff against HEAD (files, insertions, deletions).
-type GitInfo = (Option<String>, Option<(u32, u32, u32)>);
-
 /// What the git watcher looks at: each live agent's folder, and whether
 /// anyone is attached to see the result.
 #[derive(Default)]
@@ -4579,13 +4572,7 @@ fn spawn_git_watcher(targets: Arc<Mutex<GitTargets>>, tx: Sender<AppEvent>) {
                 for (id, dir) in &agents {
                     let now = by_dir
                         .entry(dir)
-                        .or_insert_with(|| {
-                            let branch = git(dir, &["branch", "--show-current"])
-                                .filter(|b| !b.is_empty())
-                                .or_else(|| git(dir, &["rev-parse", "--short", "HEAD"]));
-                            let diff = branch.as_ref().and_then(|_| diff_of(dir));
-                            (branch, diff)
-                        })
+                        .or_insert_with(|| look(dir))
                         .clone();
                     if known.get(id) != Some(&now) {
                         known.insert(*id, now.clone());
@@ -4598,57 +4585,6 @@ fn spawn_git_watcher(targets: Arc<Mutex<GitTargets>>, tx: Sender<AppEvent>) {
             }
         })
         .ok();
-}
-
-/// The diff against HEAD, as `git diff HEAD --shortstat` counts it (renames
-/// too), but read-only. `git diff` rewrites the index whenever files were
-/// touched, so every few seconds it would hold `index.lock`, and an agent's
-/// own `git add` or `git commit` landing then fails with "index.lock: File
-/// exists". `GIT_OPTIONAL_LOCKS=0` doesn't stop it (git 2.56); plumbing
-/// never writes the index.
-const DIFF_STAT: &[&str] = &["diff-index", "-M", "--shortstat", "HEAD"];
-
-/// The files git doesn't track yet, which `DIFF_STAT` never counts though the
-/// review shows them. Read-only too.
-const UNTRACKED: &[&str] = &["ls-files", "--others", "--exclude-standard", "-z"];
-
-/// How much of the untracked files is read for their lines on each look (it
-/// comes every few seconds); past that they're counted, not read.
-const UNTRACKED_READ: u64 = 4 << 20;
-
-/// What an agent's card shows for the repository `dir` is in: files changed,
-/// lines added, lines removed, against HEAD, untracked files as the review
-/// has them. With no HEAD yet (a fresh repository), only untracked files.
-fn diff_of(dir: &Path) -> Option<(u32, u32, u32)> {
-    let top = PathBuf::from(git(dir, &["rev-parse", "--show-toplevel"])?);
-    let (mut files, mut added, removed) = git(&top, DIFF_STAT).map(|s| parse_shortstat(&s)).unwrap_or_default();
-    let mut budget = UNTRACKED_READ;
-    for path in git(&top, UNTRACKED)?.split('\0').filter(|p| !p.is_empty()) {
-        files += 1;
-        let full = top.join(path);
-        let len = std::fs::metadata(&full).map_or(0, |m| m.len());
-        if len <= budget {
-            budget -= len;
-            added += crate::review::untracked_added(&full);
-        }
-    }
-    Some((files, added, removed))
-}
-
-fn parse_shortstat(s: &str) -> (u32, u32, u32) {
-    let mut r = (0, 0, 0);
-    for part in s.split(',') {
-        let part = part.trim();
-        let n: u32 = part.split_whitespace().next().and_then(|n| n.parse().ok()).unwrap_or(0);
-        if part.contains("file") {
-            r.0 = n;
-        } else if part.contains("insertion") {
-            r.1 = n;
-        } else if part.contains("deletion") {
-            r.2 = n;
-        }
-    }
-    r
 }
 
 /// A burst of completions gets one sound, without delaying the workspace.
@@ -6996,93 +6932,6 @@ mod tests {
         assert_eq!(expand(" ~/code "), Path::new(&home).join("code"));
         assert_eq!(expand("~bob/x"), PathBuf::from("~bob/x"));
         assert_eq!(expand("/abs"), PathBuf::from("/abs"));
-    }
-
-    #[test]
-    fn git_shortstat() {
-        assert_eq!(parse_shortstat(" 3 files changed, 10 insertions(+), 2 deletions(-)"), (3, 10, 2));
-        assert_eq!(parse_shortstat(" 1 file changed, 1 insertion(+)"), (1, 1, 0));
-        assert_eq!(parse_shortstat(" 1 file changed, 4 deletions(-)"), (1, 0, 4));
-        assert_eq!(parse_shortstat(""), (0, 0, 0));
-    }
-
-    #[test]
-    fn the_diff_stat_counts_like_git_diff_but_never_writes_the_index() {
-        let dir = std::env::temp_dir().join(format!("trix-test-diffstat-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let run = |args: &[&str]| {
-            let ok = Command::new("git")
-                .arg("-C")
-                .arg(&dir)
-                .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
-                .args(args)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success());
-            assert!(ok, "git {args:?}");
-        };
-        run(&["init", "-q"]);
-        for f in ["touched", "edited", "moved"] {
-            std::fs::write(dir.join(f), "1\n2\n3\n").unwrap();
-        }
-        run(&["add", "."]);
-        run(&["commit", "-q", "--no-verify", "-m", "init"]);
-        // What an agent at work leaves: a file rewritten as it was (only its
-        // stat differs, which is what makes `git diff` refresh the index),
-        // one edited, one renamed.
-        let later = std::time::SystemTime::now() + Duration::from_secs(10);
-        std::fs::File::options().write(true).open(dir.join("touched")).unwrap().set_modified(later).unwrap();
-        std::fs::write(dir.join("edited"), "1\n2\n3\n4\n").unwrap();
-        run(&["mv", "moved", "renamed"]);
-        let index = dir.join(".git/index");
-        let before = std::fs::metadata(&index).and_then(|m| m.modified()).unwrap();
-
-        let stat = git(&dir, DIFF_STAT).expect("diff-index runs");
-        assert_eq!(parse_shortstat(&stat), (2, 1, 0), "the edit, and the rename as one file: {stat}");
-        assert_eq!(std::fs::metadata(&index).and_then(|m| m.modified()).unwrap(), before, "the index is left alone");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_cards_diff_counts_new_files_as_the_review_does() {
-        let dir = std::env::temp_dir().join(format!("trix-test-carddiff-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("sub")).unwrap();
-        let run = |args: &[&str]| {
-            let ok = Command::new("git")
-                .arg("-C")
-                .arg(&dir)
-                .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
-                .args(args)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success());
-            assert!(ok, "git {args:?}");
-        };
-        run(&["init", "-q"]);
-        std::fs::write(dir.join("new.rs"), "a\nb\nc\n").unwrap();
-        assert_eq!(diff_of(&dir), Some((1, 3, 0)), "no HEAD yet: the untracked file alone");
-
-        std::fs::write(dir.join(".gitignore"), "ignored/\n").unwrap();
-        std::fs::write(dir.join("kept"), "1\n2\n").unwrap();
-        run(&["add", ".gitignore", "kept"]);
-        run(&["commit", "-q", "--no-verify", "-m", "init"]);
-        std::fs::write(dir.join("kept"), "1\n").unwrap();
-        std::fs::write(dir.join("sub/deep.txt"), "x\ny").unwrap();
-        std::fs::write(dir.join("blob.bin"), [1, 0, 2]).unwrap();
-        std::fs::create_dir_all(dir.join("ignored")).unwrap();
-        std::fs::write(dir.join("ignored/out.log"), "1\n2\n3\n4\n").unwrap();
-
-        let want = (4, 5, 1);
-        assert_eq!(diff_of(&dir), Some(want), "the edit, new.rs, sub/deep.txt and blob.bin (no lines); not what's ignored");
-        assert_eq!(diff_of(&dir.join("sub")), Some(want), "the whole repository's, from a folder in it");
-        let (files, _) = crate::review::load(&dir).unwrap();
-        let review = files.iter().fold((files.len() as u32, 0, 0), |(n, a, r), f| (n, a + f.added, r + f.removed));
-        assert_eq!(review, want, "what the review shows");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

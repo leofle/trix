@@ -16,6 +16,7 @@ mod install;
 mod instructions;
 mod layout;
 mod ledger;
+mod look;
 mod modes;
 #[cfg(target_os = "macos")]
 mod notifier;

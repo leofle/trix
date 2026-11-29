@@ -3,7 +3,7 @@
 //! that follow a review, run from trix: commit, push, open a PR, merge, and
 //! clean up the worktree.
 //!
-//! Reading the diff never writes the index (see `app::DIFF_STAT`): plumbing
+//! Reading the diff never writes the index (see `look::DIFF_STAT`): plumbing
 //! (`diff-index`) for tracked files, and untracked ones read off disk. The
 //! git steps run in the background, one at a time per review, and report
 //! back with `AppEvent::Review`.
