@@ -561,6 +561,33 @@ mod tests {
         }
     }
 
+    /// Reading a pipe would wait for a writer that never comes, and the
+    /// watcher with it.
+    #[test]
+    fn a_pipe_where_git_would_be_never_holds_up_a_look() {
+        let lab = Lab::new("pipe");
+        for at in [".git", "HEAD", ".git/HEAD", ".git/config", ".git/commondir", ".git/refs/heads/main"] {
+            let dir = lab.at("p").join(at.replace('/', "-"));
+            lab.write(&format!("p/{}/.git/objects/x", at.replace('/', "-")), "");
+            let pipe = dir.join(at);
+            if !at.starts_with(".git/") {
+                std::fs::remove_dir_all(dir.join(".git")).unwrap();
+            } else {
+                std::fs::create_dir_all(dir.join(".git/refs/heads")).unwrap();
+                std::fs::write(dir.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+            }
+            let _ = std::fs::remove_file(&pipe);
+            if !Command::new("mkfifo").arg(&pipe).status().is_ok_and(|s| s.success()) {
+                eprintln!("no mkfifo here");
+                return;
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            let d = dir.clone();
+            std::thread::spawn(move || tx.send(quick(&d, |_| false)));
+            assert!(rx.recv_timeout(Duration::from_secs(10)).is_ok(), "{at} is a pipe, and the look waits on it");
+        }
+    }
+
     #[test]
     fn a_file_git_cannot_get_at_counts_as_it_did() {
         use std::os::unix::fs::PermissionsExt;
