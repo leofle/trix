@@ -4604,9 +4604,11 @@ fn spawn_git_watcher(targets: Arc<Mutex<GitTargets>>, tx: Sender<AppEvent>) {
 /// too), but read-only. `git diff` rewrites the index whenever files were
 /// touched, so every few seconds it would hold `index.lock`, and an agent's
 /// own `git add` or `git commit` landing then fails with "index.lock: File
-/// exists". `GIT_OPTIONAL_LOCKS=0` doesn't stop it (git 2.56); plumbing
-/// never writes the index.
-const DIFF_STAT: &[&str] = &["diff-index", "-M", "--shortstat", "HEAD"];
+/// exists". `GIT_OPTIONAL_LOCKS=0` doesn't stop `git diff` (git 2.56); plumbing
+/// never writes the index of its own repository. But it runs `git status` in
+/// each submodule, which refreshes the submodule's index unless told not to:
+/// hence the flag, which sets that variable for what it runs.
+const DIFF_STAT: &[&str] = &["--no-optional-locks", "diff-index", "-M", "--shortstat", "HEAD"];
 
 /// The files git doesn't track yet, which `DIFF_STAT` never counts though the
 /// review shows them. Read-only too.
@@ -7042,6 +7044,50 @@ mod tests {
         let stat = git(&dir, DIFF_STAT).expect("diff-index runs");
         assert_eq!(parse_shortstat(&stat), (2, 1, 0), "the edit, and the rename as one file: {stat}");
         assert_eq!(std::fs::metadata(&index).and_then(|m| m.modified()).unwrap(), before, "the index is left alone");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Its submodules' index too: a touched file in one is enough for a plain
+    /// `diff-index` to take that index's lock and write it.
+    #[test]
+    fn the_diff_stat_never_writes_a_submodules_index() {
+        let dir = std::env::temp_dir().join(format!("trix-test-subindex-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let git = |at: &str, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir.join(at))
+                .args(["-c", "protocol.file.allow=always", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        git("src", &["init", "-q", "-b", "main"]);
+        std::fs::write(dir.join("src/f"), "1\n").unwrap();
+        git("src", &["add", "-A"]);
+        git("src", &["commit", "-qm", "x"]);
+        std::fs::create_dir(dir.join("r")).unwrap();
+        git("r", &["init", "-q", "-b", "main"]);
+        git("r", &["submodule", "add", "-q", dir.join("src").to_str().unwrap(), "sub"]);
+        git("r", &["commit", "-qam", "sub"]);
+        let index = dir.join("r/.git/modules/sub/index");
+        let state = || (std::fs::read(&index).unwrap(), std::fs::metadata(&index).unwrap().modified().unwrap());
+        // Same content, other times: what makes `git status` refresh the index.
+        let touch = |secs| {
+            let t = std::time::SystemTime::now() + std::time::Duration::from_secs(secs);
+            std::fs::File::options().write(true).open(dir.join("r/sub/f")).unwrap().set_modified(t).unwrap();
+        };
+        touch(10);
+        let before = state();
+        assert_eq!(diff_of(&dir.join("r")), Some((0, 0, 0)));
+        crate::review::load(&dir.join("r")).expect("a review of it");
+        assert!(state() == before, "a look and a review leave the submodule's index alone");
+        // It can tell: without the flag, diff-index writes it.
+        touch(20);
+        git("r", &["diff-index", "-M", "--shortstat", "HEAD"]);
+        assert!(state() != before, "the control");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
