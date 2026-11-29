@@ -415,7 +415,7 @@ mod tests {
                 (std::os::unix::fs::MetadataExt::ino(&m), m.modified().unwrap(), std::fs::read(lab.at("r/.git/index")).unwrap())
             };
             let before = index();
-                        for _ in 0..3 {
+            for _ in 0..3 {
                 assert_eq!(look(&lab.at("r")).1, Some((1, 1, 0)));
             }
             lab.write("r/in/b.txt", "2\n");
