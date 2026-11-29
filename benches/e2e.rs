@@ -958,7 +958,7 @@ const SCENARIOS: &[Scenario] = &[
     Scenario { name: "cpu-8-working", rounds: 5, linux: true, run: |t, g| cpu(t, g, 8, "spin 100", true) },
     Scenario { name: "cpu-20-working", rounds: 5, linux: true, run: |t, g| cpu(t, g, 20, "spin 100", true) },
     Scenario { name: "cpu-stream", rounds: 5, linux: true, run: cpu_stream },
-    Scenario { name: "git-runs", rounds: 2, linux: true, run: git_runs },
+    Scenario { name: "git-runs", rounds: 5, linux: true, run: git_runs },
 ];
 
 fn add(got: &mut Got, metric: &str, v: f64) {
@@ -1305,9 +1305,10 @@ fn cli(trix: &Path, got: &mut Got) {
     }
 }
 
-/// `n` agents, each in a worktree of its own: what 12 seconds of them cost.
+/// `n` agents, each in a worktree of its own: what 12 seconds of them cost, or
+/// with nobody attached 40, which is two of the looks git gets then.
 fn cpu(trix: &Path, got: &mut Got, n: usize, what: &str, attached: bool) {
-    const WINDOW: Duration = Duration::from_secs(12);
+    let window = Duration::from_secs(if attached { 12 } else { 40 });
     let mut sb = Sandbox::new(trix);
     let dirs = sb.worktrees(n);
     sb.start();
@@ -1317,9 +1318,9 @@ fn cpu(trix: &Path, got: &mut Got, n: usize, what: &str, attached: bool) {
     let (pid, holders) = (sb.server_pid(), sb.holders());
     let total = |pids: &[u32]| pids.iter().map(|&p| used(p).cpu).sum::<f64>();
     let (was, held, frames) = (used(pid), total(&holders), t.as_ref().map_or(0, Terminal::frames));
-    std::thread::sleep(WINDOW);
+    std::thread::sleep(window);
     let u = used(pid) - was;
-    let s = WINDOW.as_secs_f64();
+    let s = window.as_secs_f64();
     let what = if what == "idle" { "idle" } else { "working" };
     let who = format!("cpu: {n} {what}{}", if attached { "" } else { ", detached" });
     add(got, &format!("{who}: server (ms/s)"), u.cpu / s);
@@ -1350,7 +1351,7 @@ fn cpu_stream(trix: &Path, got: &mut Got) {
     add(got, "cpu: 200 KB/s in front: frames (/s)", (t.frames() - frames) as f64 / 8.0);
 }
 
-/// How many `git`s 8 idle agents in worktrees of their own take in 30 seconds.
+/// How many `git`s 8 idle agents in worktrees of their own take in 15 seconds.
 fn git_runs(trix: &Path, got: &mut Got) {
     let mut sb = Sandbox::new(trix);
     sb.count_git();
@@ -1360,8 +1361,8 @@ fn git_runs(trix: &Path, got: &mut Got) {
     let t = sb.attach();
     std::thread::sleep(Duration::from_secs(4));
     let was = sb.git_runs();
-    std::thread::sleep(Duration::from_secs(30));
-    add(got, "git runs: 8 idle agents, 30 s", (sb.git_runs() - was) as f64);
+    std::thread::sleep(Duration::from_secs(15));
+    add(got, "git runs: 8 idle agents, 15 s", (sb.git_runs() - was) as f64);
     drop(t);
 }
 
