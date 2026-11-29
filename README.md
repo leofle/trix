@@ -852,7 +852,7 @@ benches/compare.sh origin/main           # this tree against another commit, the
 benches/compare.sh origin/main --only key,flood --rounds 20
 ```
 
-The benchmarks (`benches/e2e.rs`) run real release binaries in throwaway sandboxes, through a terminal of their own, with themselves as every agent: no workspace you have open is touched and no real agent runs. Each metric gets its median, p99 and spread, and against another commit the ratio with its 95% interval, marked `noise` when that can't tell the two apart. Compare on a quiet machine. The CPU and memory ones read `/proc`, so only on Linux.
+The benchmarks (`benches/e2e.rs`) run real release binaries in throwaway sandboxes, through a terminal of their own, with themselves as every agent: no workspace you have open is touched and no real agent runs. A time ends when what should be on screen is there and stays, and the searches and resizes also time the longest anyone had to wait for the server meanwhile. Each metric gets its median, p99 and spread. Against another commit it gets the ratio with its 95% interval (of the p99 too, where a round has 100 samples), and a verdict: `noise` when that can't tell the two apart, and never `better` when the p99 got worse. Two builds of the same source still differ in 2 to 6 of 100 such verdicts, and a full run has over 50 of them: a win counts once a second, independent run says the same. Compare on a quiet machine. The CPU and memory ones read `/proc`, so only on Linux.
 
 ```
 benches/e2e.rs end-to-end benchmarks; compare.sh runs them against another commit

@@ -16,12 +16,19 @@
 //! With several binaries every round runs each of them, in an order that
 //! alternates, so a slow spell of the machine hits all of them alike.
 
+use alacritty_terminal::event::VoidListener;
+use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::index::{Column, Line};
+use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::{Config, Term};
+use alacritty_terminal::vte::ansi::Processor;
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -35,6 +42,11 @@ const LONG: Duration = Duration::from_secs(120);
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // As the shell of a sandbox that wants to know when its shells came up.
+    if std::env::args().next().is_some_and(|me| me.ends_with("/benchsh")) {
+        note("up.log", "up");
+        return load(&["idle".into()]);
+    }
     if args.first().map(String::as_str) == Some("__load") {
         return load(&args[1..]);
     }
@@ -215,10 +227,29 @@ fn load(args: &[String]) {
                 std::thread::sleep(Duration::from_millis(n as u64));
             }
         }
-        // `n` lines of scrollback.
+        // `n` lines of scrollback, and then each size the terminal gets.
         "fill" => {
             say(&text(n));
             say(END);
+            extern "C" fn woken(_: libc::c_int) {}
+            unsafe {
+                // Without SA_RESTART: the read below comes back for it.
+                let mut act: libc::sigaction = std::mem::zeroed();
+                act.sa_sigaction = woken as extern "C" fn(libc::c_int) as usize;
+                libc::sigaction(libc::SIGWINCH, &act, std::ptr::null_mut());
+            }
+            loop {
+                let got = unsafe { libc::read(0, buf.as_mut_ptr().cast(), buf.len()) };
+                if got >= 0 || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                    if got <= 0 {
+                        return;
+                    }
+                    continue;
+                }
+                let mut size = winsize(0, 0);
+                unsafe { libc::ioctl(0, libc::TIOCGWINSZ as _, &raw mut size) };
+                note("sizes.log", &size.ws_col.to_string());
+            }
         }
         // Once something is typed, `n` MB as fast as they go.
         "flood" => {
@@ -268,6 +299,21 @@ fn load(args: &[String]) {
         other => panic!("no load '{other}'"),
     }
     while input.read(&mut buf).is_ok_and(|n| n > 0) {}
+}
+
+/// The clock every process here shares, in ns.
+fn mono() -> u64 {
+    let mut t: libc::timespec = unsafe { std::mem::zeroed() };
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut t) };
+    t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64
+}
+
+/// Leave word, with the time, in a file of the sandbox's home.
+fn note(file: &str, what: &str) {
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    if let Ok(mut f) = File::options().create(true).append(true).open(home.join(file)) {
+        let _ = f.write_all(format!("{what} {}\n", mono()).as_bytes());
+    }
 }
 
 fn raw_mode(fd: i32) {
@@ -337,11 +383,33 @@ impl Sandbox {
             ("XDG_CACHE_HOME", p("cache")),
             ("XDG_DATA_HOME", p("cache")),
             ("BENCH_SESSION", session.clone()),
+            // The checkout this is in isn't the sandbox's business.
+            ("GIT_CEILING_DIRECTORIES", root.display().to_string()),
         ];
         let env: Vec<_> = env.map(|(k, v)| (k.to_string(), v)).into();
         let up = Up { trix: trix.to_path_buf(), env, root, run };
         UP.lock().unwrap().push(up.clone());
-        Sandbox { up, session, server: None, agents: 0 }
+        let sb = Sandbox { up, session, server: None, agents: 0 };
+        let mut git = Command::new(real_git());
+        git.arg("-C").arg(sb.work()).args(["rev-parse", "--git-dir"]).env_clear().envs(sb.up.env.iter().cloned());
+        assert!(!git.stdout(Stdio::null()).stderr(Stdio::null()).status().unwrap().success(), "a sandbox's work folder is in a git repository");
+        sb
+    }
+
+    /// What its agents left word of in `file`: what, and when.
+    fn notes(&self, file: &str) -> Vec<(String, u64)> {
+        let text = std::fs::read_to_string(self.up.root.join("home").join(file)).unwrap_or_default();
+        text.lines().filter_map(|l| l.split_once(' ')).filter_map(|(w, at)| Some((w.to_string(), at.parse().ok()?))).collect()
+    }
+
+    /// Ask `done` until it says so.
+    fn until(&self, what: &str, mut done: impl FnMut() -> bool) -> Instant {
+        let since = Instant::now();
+        while !done() {
+            assert!(since.elapsed() < LONG, "never: {what}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Instant::now()
     }
 
     /// Every `git` trix runs leaves a byte in `git.log` first.
@@ -445,7 +513,7 @@ impl Sandbox {
     }
 
     fn attach(&self) -> Terminal {
-        let t = Terminal::spawn(self.cmd(&["attach"]), 160, 45);
+        let t = Terminal::spawn(self.cmd(&["attach"]), COLS, ROWS);
         t.wait(0, "trix").expect("the workspace on screen");
         t
     }
@@ -527,10 +595,68 @@ struct Seen {
     ended: bool,
 }
 
+/// What a terminal that got those bytes shows.
+struct Screen {
+    term: Term<VoidListener>,
+    parser: Processor,
+    /// How many of the reads it has had.
+    fed: usize,
+}
+
+struct Size(u16, u16);
+
+impl Dimensions for Size {
+    fn total_lines(&self) -> usize {
+        self.1.into()
+    }
+    fn screen_lines(&self) -> usize {
+        self.1.into()
+    }
+    fn columns(&self) -> usize {
+        self.0.into()
+    }
+}
+
+impl Screen {
+    fn new(cols: u16, rows: u16) -> Screen {
+        Screen { term: Term::new(Config::default(), &Size(cols, rows), VoidListener), parser: Processor::new(), fed: 0 }
+    }
+
+    /// Feed it the next read, if there is one: when that came.
+    fn feed(&mut self, seen: &Seen) -> Option<Instant> {
+        let (end, at) = *seen.reads.get(self.fed)?;
+        let start = if self.fed == 0 { 0 } else { seen.reads[self.fed - 1].0 };
+        self.parser.advance(&mut self.term, &seen.bytes[start..end]);
+        self.fed += 1;
+        Some(at)
+    }
+
+    /// Its rows, a column a character (a wide one has a blank after it).
+    fn rows(&self) -> Vec<Vec<char>> {
+        let g = self.term.grid();
+        let cell = |l: usize, c: usize| {
+            let c = &g[Line(l as i32)][Column(c)];
+            if c.flags.contains(Flags::WIDE_CHAR_SPACER) || c.c == '\0' { ' ' } else { c.c }
+        };
+        (0..g.screen_lines()).map(|l| (0..g.columns()).map(|c| cell(l, c)).collect()).collect()
+    }
+}
+
+/// The columns of `rows` from `x`, as text.
+fn from_column(rows: &[Vec<char>], x: usize) -> Vec<String> {
+    rows.iter().map(|r| r[x.min(r.len())..].iter().collect::<String>().trim_end().to_string()).collect()
+}
+
+/// As one text, its wide characters without the blanks after them.
+fn joined(rows: &[Vec<char>]) -> String {
+    from_column(rows, 0).join("\n")
+}
+
 struct Terminal {
     master: File,
     child: Child,
     seen: Arc<(Mutex<Seen>, Condvar)>,
+    screen: RefCell<Screen>,
 }
 
 impl Terminal {
@@ -581,7 +707,7 @@ impl Terminal {
                 }
             }
         });
-        Terminal { master, child, seen }
+        Terminal { master, child, seen, screen: RefCell::new(Screen::new(cols, rows)) }
     }
 
     fn send(&self, s: &str) -> Instant {
@@ -591,6 +717,8 @@ impl Terminal {
     }
 
     fn resize(&self, cols: u16, rows: u16) -> Instant {
+        self.rows();
+        self.screen.borrow_mut().term.resize(Size(cols, rows));
         let at = Instant::now();
         let size = winsize(cols, rows);
         unsafe { libc::ioctl(self.master.as_raw_fd(), libc::TIOCSWINSZ as _, &raw const size) };
@@ -607,9 +735,50 @@ impl Terminal {
         self.wait_for(from, LONG, |b| find(b, text.as_bytes()).map(|i| i + text.len()))
     }
 
-    /// When anything came, after byte `from`.
-    fn wait_any(&self, from: usize) -> Option<Instant> {
-        self.wait_for(from, Duration::from_secs(5), |b| (!b.is_empty()).then_some(1))
+    /// What it shows now.
+    fn rows(&self) -> Vec<Vec<char>> {
+        let (seen, mut screen) = (self.seen.0.lock().unwrap(), self.screen.borrow_mut());
+        while screen.feed(&seen).is_some() {}
+        screen.rows()
+    }
+
+    /// When, after `at`, the screen came to show what it then showed for
+    /// `quiet`: the part of it `part` takes, None while that isn't right yet.
+    /// What is right at first and changes again wasn't done, so nothing that
+    /// comes later is left out, and what never changes back isn't waited for.
+    fn shown(&self, at: Instant, quiet: Duration, part: impl Fn(&[Vec<char>]) -> Option<String>) -> Option<Instant> {
+        let until = at + LONG;
+        let mut since: Option<(Instant, String)> = None;
+        let mut seen = self.seen.0.lock().unwrap();
+        loop {
+            let mut screen = self.screen.borrow_mut();
+            while let Some(read) = screen.feed(&seen) {
+                if read < at {
+                    continue;
+                }
+                let now = part(&screen.rows());
+                if since.as_ref().map(|(_, was)| was) != now.as_ref() {
+                    since = now.map(|text| (read, text));
+                }
+            }
+            drop(screen);
+            let now = Instant::now();
+            let end = match &since {
+                Some((at, _)) if now >= *at + quiet => return Some(*at),
+                Some((at, _)) => *at + quiet,
+                None if now >= until || seen.ended => return None,
+                None => until,
+            };
+            seen = self.seen.1.wait_timeout(seen, end - now).unwrap().0;
+        }
+    }
+
+    /// When, after `at`, all of `texts` were on screen.
+    fn shows(&self, at: Instant, texts: &[&str]) -> Option<Instant> {
+        self.shown(at, Duration::from_millis(100), |rows| {
+            let all = joined(rows);
+            texts.iter().all(|t| all.contains(t)).then(String::new)
+        })
     }
 
     /// When the part `done` names (bytes after `from`) had all come.
@@ -714,7 +883,47 @@ fn rss(pid: u32) -> f64 {
     s.lines().find_map(|l| l.strip_prefix("VmRSS:")?.trim().split(' ').next()?.parse::<f64>().ok()).unwrap_or(0.0) / 1024.0
 }
 
+/// Asks the server something over and over, as `trix ls` does, and so finds
+/// how long its main loop keeps anyone waiting.
+struct Probe {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    asking: std::thread::JoinHandle<Vec<(Instant, Instant)>>,
+}
+
+impl Probe {
+    fn start(sb: &Sandbox) -> Probe {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (stopped, mut ask) = (stop.clone(), sb.cmd(&["ls", "--json"]));
+        ask.stdout(Stdio::null());
+        let asking = std::thread::spawn(move || {
+            let mut asked = Vec::new();
+            while !stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                let at = Instant::now();
+                assert!(ask.status().unwrap().success(), "trix ls");
+                asked.push((at, Instant::now()));
+            }
+            asked
+        });
+        Probe { stop, asking }
+    }
+
+    /// The longest wait of anyone asking after `at`, in ms.
+    fn longest(self, at: Instant) -> f64 {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let asked = self.asking.join().unwrap();
+        // One that asked just before waited for the same thing.
+        asked.iter().filter(|(_, end)| *end > at).map(|(start, end)| ms(*end - (*start).max(at))).fold(0.0, f64::max)
+    }
+}
+
 // ───────────────────────────── the scenarios ─────────────────────────────
+
+/// How big the terminal is.
+const COLS: u16 = 160;
+const ROWS: u16 = 45;
+/// How long a screen has to stay as it is to be done. Longer than anything
+/// trix puts off on purpose.
+const DONE: Duration = Duration::from_millis(500);
 
 /// Samples by metric ("name (unit)").
 type Got = BTreeMap<String, Vec<f64>>;
@@ -764,10 +973,11 @@ fn ms(d: Duration) -> f64 {
 fn start(trix: &Path, got: &mut Got) {
     let mut sb = Sandbox::new(trix);
     let at = Instant::now();
-    let t = Terminal::spawn(sb.cmd(&["shell"]), 160, 45);
-    // The agent's card: the window's title, which comes first, has no name in it.
-    let first = t.wait(0, "shell").expect("a first frame");
-    let prompt = t.wait(0, READY).expect("the shell's prompt");
+    let t = Terminal::spawn(sb.cmd(&["shell"]), COLS, ROWS);
+    // The agent's card.
+    let first = t.shows(at, &["shell"]).expect("a first frame");
+    let t2 = t.wait(0, READY).expect("the shell's prompt");
+    let prompt = if joined(&t.rows()).contains(READY) { t2 } else { t.shows(at, &[READY]).expect("the prompt on screen") };
     sb.check();
     add(got, "start: first frame (ms)", ms(first - at));
     add(got, "start: shell prompt (ms)", ms(prompt - at));
@@ -786,8 +996,9 @@ fn attach(trix: &Path, got: &mut Got) {
     sb.agents(8, "idle", |_| w.clone());
     for _ in 0..5 {
         let at = Instant::now();
-        let t = Terminal::spawn(sb.cmd(&["attach"]), 160, 45);
-        let first = t.wait(0, "a1").expect("a frame");
+        let t = Terminal::spawn(sb.cmd(&["attach"]), COLS, ROWS);
+        // The cards, and what the one in front has in its pane.
+        let first = t.shows(at, &["a1", "a5", READY]).expect("a frame");
         add(got, "attach: first frame, 8 agents (ms)", ms(first - at));
     }
 }
@@ -798,12 +1009,25 @@ fn restore(trix: &Path, got: &mut Got) {
     let agents: Vec<_> = (1..=20).map(|i| serde_json::json!({"kind": "shell", "name": format!("s{i}"), "cwd": sb.work()})).collect();
     let saved = serde_json::json!({"version": 1, "focus": 0, "agents": agents});
     std::fs::write(sb.up.root.join(format!("state/trix/workspace-{}.json", sb.session)), saved.to_string()).unwrap();
-    let at = Instant::now();
-    let t = Terminal::spawn(sb.cmd(&[]), 160, 45);
-    let all = t.wait(0, "s7").expect("the agents on screen");
+    // Each shell says when it came up.
+    let shell = sb.up.root.join("bin/benchsh");
+    std::os::unix::fs::symlink(std::env::current_exe().unwrap(), &shell).unwrap();
+    let mut open = sb.cmd(&[]);
+    open.env("SHELL", shell);
+    let (at, began) = (Instant::now(), mono());
+    let t = Terminal::spawn(open, COLS, ROWS);
+    let seen = t.shows(at, &["s1", "s2", "s3", "s4", "s5", READY]).expect("the agents on screen");
     sb.check();
-    add(got, "restore: 20 shells on screen (ms)", ms(all - at));
-    assert_eq!(sb.holders().len(), 20, "every agent is back");
+    let up = || sb.notes("up.log");
+    sb.until("all 20 shells up", || up().len() >= 20);
+    for i in 1..=20 {
+        sb.until("a shell's prompt", || sb.trix(&["read", &format!("s{i}"), "-n", "5"]).contains(READY));
+    }
+    let ready = at.elapsed();
+    add(got, "restore: 20 shells on screen (ms)", ms(seen - at));
+    add(got, "restore: the last of 20 shells up (ms)", up().iter().map(|(_, t)| (t - began) as f64 / 1e6).fold(0.0, f64::max));
+    add(got, "restore: every prompt there to read (ms)", ms(ready));
+    assert_eq!((sb.holders().len(), up().len()), (20, 20), "every agent is back, once");
 }
 
 /// The server is killed with 8 agents whose holders have all they keep: a new
@@ -818,9 +1042,17 @@ fn reattach(trix: &Path, got: &mut Got) {
     old.kill().unwrap();
     old.wait().unwrap();
     let at = Instant::now();
-    sb.start();
-    sb.trix(&["ls"]);
-    add(got, "reattach: 8 full holders (ms)", ms(at.elapsed()));
+    add(got, "reattach: server answers (ms)", ms(sb.start()));
+    // The last line of each, and one far back in what it printed.
+    for i in 1..=8 {
+        sb.until("an agent's last line", || sb.trix(&["read", &format!("a{i}"), "-n", "2"]).contains(END));
+    }
+    add(got, "reattach: 8 full holders, every last line back (ms)", ms(at.elapsed()));
+    for i in 1..=8 {
+        let all = sb.trix(&["read", &format!("a{i}"), "-n", "9000"]);
+        assert!(all.contains("ok. 79998 passed") && all.contains("ok. 76002 passed"), "a{i} has its scrollback back");
+    }
+    assert_eq!(sb.holders().len(), 8, "every agent is back, once");
 }
 
 /// Time `n` keys from being typed to their echo on screen.
@@ -844,6 +1076,12 @@ fn keys(t: &Terminal, n: usize, got: &mut Got, metric: &str) {
         }
     }
     assert!(missed * 20 < n, "{missed} of {n} keys never showed");
+    // Keys answered at once come in two kinds, those that wait for the next
+    // frame and those that don't, and a median is only ever one of them.
+    let name = metric.trim_end_matches(" (ms)");
+    let all = got[metric].clone();
+    add(got, &format!("{name}: mean of a round (ms)"), all.iter().sum::<f64>() / all.len() as f64);
+    add(got, &format!("{name}: over 8 ms (%)"), 100.0 * all.iter().filter(|t| **t > 8.0).count() as f64 / all.len() as f64);
 }
 
 /// Typing into an agent that takes `delay` ms to answer, nothing else going on.
@@ -911,6 +1149,22 @@ fn tui(trix: &Path, got: &mut Got) {
     }
 }
 
+/// What the pane in front shows, inside its border. (Its top and bottom have
+/// the title and how long the agent has been idle, which change by themselves.)
+fn pane(rows: &[Vec<char>]) -> Vec<String> {
+    let inside = rows.iter().filter(|r| r.get(SIDEBAR).is_some_and(|c| *c == '│'));
+    inside.map(|r| r[SIDEBAR + 1..r.len() - EDGE].iter().collect::<String>().trim_end().to_string()).collect()
+}
+
+/// The column of its left border, and its right one's from the end.
+const SIDEBAR: usize = 37;
+const EDGE: usize = 2;
+
+/// The numbers of `fill`'s lines that show: the `test result` ones.
+fn numbers(pane: &[String]) -> Vec<usize> {
+    pane.iter().filter_map(|l| l.split_once("ok. ")?.1.split_once(" passed")?.0.parse().ok()).collect()
+}
+
 /// 8 agents whose scrollback is full: searching it, scrolling it, resizing it.
 fn scrollback(trix: &Path, got: &mut Got) {
     let mut sb = Sandbox::new(trix);
@@ -920,33 +1174,86 @@ fn scrollback(trix: &Path, got: &mut Got) {
     sb.agents(8, "fill 12000", |_| w.clone());
     drop(first);
     let t = sb.attach();
-    t.settle(Duration::from_millis(500));
+    t.settle(DONE);
+    let top = || numbers(&pane(&t.rows())).first().copied().expect("the scrollback on screen");
     for _ in 0..40 {
-        std::thread::sleep(Duration::from_millis(30));
-        let from = t.mark();
-        let at = t.send("\x1b[5;2~");
-        add(got, "scroll: a page back (ms)", ms(t.wait_any(from).expect("a scrolled screen") - at));
+        std::thread::sleep(Duration::from_millis(10));
+        let (was, at) = (top(), t.send("\x1b[5;2~"));
+        let done = t.shown(at, Duration::from_millis(30), |rows| {
+            let pane = pane(rows);
+            // Every line between the top and the bottom one is there.
+            let n = numbers(&pane);
+            let whole = n.windows(2).all(|w| w[1] > w[0] && w[1] - w[0] <= 4);
+            (n.first().is_some_and(|n| *n < was) && whole).then(|| pane.join("\n"))
+        });
+        add(got, "scroll: a page back (ms)", ms(done.expect("a scrolled screen") - at));
     }
-    t.send("\x1b[6;2~");
-    t.settle(Duration::from_millis(300));
+    for _ in 0..50 {
+        t.send("\x1b[6;2~");
+    }
+    t.settle(DONE);
     for (cols, rows) in [(120, 40), (160, 45), (119, 40), (161, 45)] {
-        let from = t.mark();
+        let told = sb.notes("sizes.log").len();
+        let probe = Probe::start(&sb);
+        std::thread::sleep(Duration::from_millis(30));
+        let began = mono();
         let at = t.resize(cols, rows);
-        // A clear comes first; the screen drawn again is thousands of bytes.
-        let drawn = t.wait_for(from, LONG, |b| (b.len() > 2500).then_some(2500)).expect("a resized screen");
-        add(got, "resize: 8 full scrollbacks (ms)", ms(drawn - at));
-        t.settle(Duration::from_millis(400));
+        let done = t.shown(at, DONE, |screen| {
+            let pane = pane(screen);
+            // The border at the new width, all the way down, and the last
+            // lines whole again, whatever rows they take now.
+            let edge = screen.iter().filter(|r| r[r.len() - EDGE] == '│').count() == pane.len() && pane.len() + 4 >= rows as usize;
+            let text: String = pane.iter().flat_map(|l| l.chars()).filter(|c| !c.is_whitespace()).collect();
+            let last = [11990usize, 11994, 11996, 11998].iter().all(|i| text.contains(&format!("{i}testresult:ok.{i}passed;0failed;finishedin0.{:02}sintheusualplace", i % 100)));
+            (edge && last && text.contains(END)).then(|| pane.join("\n"))
+        });
+        let done = done.unwrap_or_else(|| panic!("never right at {cols} columns:\n{}", joined(&t.rows())));
+        add(got, "resize: 8 full scrollbacks (ms)", ms(done - at));
+        std::thread::sleep(DONE);
+        add(got, "resize: longest wait for the server (ms)", probe.longest(at));
+        // Every agent has been told, the ones that don't show too.
+        let sizes = sb.notes("sizes.log").split_off(told);
+        let last = sizes.last().expect("the agents heard of it").0.clone();
+        assert!(sizes.len() >= 8 && sizes.iter().filter(|(c, _)| *c == last).count() >= 8, "all 8 agents got the new size: {sizes:?}");
+        add(got, "resize: the last of 8 agents told (ms)", sizes.iter().map(|(_, at)| (at - began) as f64 / 1e6).fold(0.0, f64::max));
     }
     // Letter by letter it searches at most every 150 ms: one paste, one search.
-    for q in ["zzz not there", "passed; 0 failed", "11997"] {
+    let mut search = |metric: &str, paste: &str, count: &str, row: &str, rows: usize| {
+        let probe = Probe::start(&sb);
+        std::thread::sleep(Duration::from_millis(30));
+        let at = t.send(&format!("\x1b[200~{paste}\x1b[201~"));
+        let done = t.shown(at, DONE, |screen| {
+            let box_ = search_box(screen)?;
+            (box_.contains(count) && (rows == 0 || box_.matches(row).count() >= rows)).then_some(box_)
+        });
+        let done = done.unwrap_or_else(|| panic!("never found {paste}:\n{}", joined(&t.rows())));
+        add(got, metric, ms(done - at));
+        std::thread::sleep(DONE);
+        add(got, "search: longest wait for the server (ms)", probe.longest(at));
+    };
+    for i in [8002, 10004] {
         t.send("\x1bf");
         t.settle(Duration::from_millis(300));
-        let from = t.mark();
-        let at = t.send(&format!("\x1b[200~{q}\x1b[201~"));
-        add(got, "search: 8 full scrollbacks (ms)", ms(t.wait_any(from).expect("what it found") - at));
+        let q = format!("ok. {i} passed");
+        // Once in the query, and in the row of each agent.
+        search("search: 8 full scrollbacks, found (ms)", &q, "8 lines · 8 agents", &q, 9);
+        // No hits is what a search that hasn't run shows too: only after one
+        // that had some does it say anything.
+        search("search: 8 full scrollbacks, nothing found (ms)", " zzz", "no matches", "", 0);
         t.send("\x1b");
         t.settle(Duration::from_millis(300));
     }
+    t.send("\x1bf");
+    t.settle(Duration::from_millis(300));
+    search("search: 8 full scrollbacks, too many (ms)", "passed; 0 failed", "1600+ lines · 8 agents", "passed; 0 failed", 10);
+}
+
+/// What the search box shows, if it's open.
+fn search_box(rows: &[Vec<char>]) -> Option<String> {
+    let at = |text: &str| rows.iter().position(|r| r.iter().collect::<String>().contains(text));
+    let (top, end) = (at("Search every agent")?, at("esc close")?);
+    let left = rows[top].iter().collect::<String>().split("Search every agent").next()?.chars().count();
+    Some(from_column(rows.get(top..=end)?, left.saturating_sub(3)).join("\n"))
 }
 
 /// What 8 agents with a full scrollback take up.
@@ -1060,18 +1367,33 @@ fn git_runs(trix: &Path, got: &mut Got) {
 
 // ───────────────────────────── running and reporting ─────────────────────────────
 
-/// A benchmark that calls noise a win is worse than none: every run checks
-/// that what decides it still tells them apart.
+/// A benchmark that calls noise a win is worse than none, and so is one that
+/// calls a loss noise: every run checks that what decides it still can.
 fn check_the_statistics() {
+    use Word::*;
     let a = [10.0, 10.4, 9.7, 10.1, 9.9, 10.3];
     let b = [10.2, 9.8, 10.1, 10.0, 10.5, 9.9];
-    assert!(against(&a, &b).ends_with("noise"), "the same thing twice: {}", against(&a, &b));
-    assert!(against(&a, &a.map(|x| x * 1.005)).ends_with("noise"), "half a percent");
-    assert!(against(&a[..2], &[5.0, 5.0]).ends_with("too few rounds"));
-    assert!(against(&a, &[0.0; 6].map(|x| x + 5.0)).ends_with(']'), "half the time");
-    assert!(against(&[0.0; 6], &[0.0; 6]).ends_with("noise"), "nothing against nothing");
+    let word = |a: &[f64], b: &[f64]| compare(a, b, false).word;
+    assert_eq!(word(&a, &b), Noise, "the same thing twice");
+    assert_eq!(word(&a, &a.map(|x| x * 1.005)), Noise, "half a percent");
+    assert_eq!(word(&a[..2], &[5.0, 5.0]), Few);
+    assert_eq!((word(&a, &[5.0; 6]), word(&[5.0; 6], &a)), (Better, Worse), "half the time");
+    assert_eq!(word(&[0.0; 6], &[0.0; 6]), Noise, "nothing against nothing");
+    assert_eq!(compare(&[0.0; 6], &[30.0; 6], true).word, Worse, "a share from nothing");
+    assert_eq!(compare(&[30.0; 6], &[30.5, 29.0, 31.0, 30.0, 29.5, 30.2], true).word, Noise, "a share that wobbles");
     assert_eq!((median(&[3.0, 1.0, 2.0]), median(&[4.0, 1.0, 3.0, 2.0])), (2.0, 2.5));
     assert_eq!((quantile(&[1.0, 2.0, 3.0, 4.0], 0.99), quantile(&[1.0, 2.0, 3.0, 4.0], 0.5)), (4.0, 2.0));
+    // Rounds of 250 samples: one in 33 of them 30 ms late moves no median.
+    let round = |seed: usize, late: bool| -> Vec<f64> { (0..250).map(|i| 9.0 + ((i * 7 + seed) % 11) as f64 * 0.05 + if late && i % 33 == 5 { 30.0 } else { 0.0 }).collect() };
+    let rounds = |late: bool| -> Vec<Vec<f64>> { (0..8).map(|r| round(r, late)).collect() };
+    assert_eq!(judge("x (ms)", &rounds(false), &rounds(false)).1, "noise");
+    assert!(judge("x (ms)", &rounds(false), &rounds(true)).1.starts_with("WORSE"), "a tail that got longer");
+    // Better in the middle, worse at the end: no win.
+    let faster: Vec<Vec<f64>> = rounds(true).into_iter().map(|r| r.into_iter().map(|x| x * 0.5).collect()).collect();
+    assert!(judge("x (ms)", &rounds(false), &faster).1.starts_with("WORSE"), "half the median, a longer tail");
+    // Two kinds of sample: which one is the median is chance.
+    let two = |odd: usize| -> Vec<Vec<f64>> { (0..8).map(|r| (0..250).map(|i| if i % 2 == 0 || (i + r) % odd == 0 { 1.0 } else { 8.5 } + if r % 2 == 0 { 0.0 } else { 7.5 }).collect()).collect() };
+    assert!(judge("x (ms)", &two(7), &two(9)).1.contains("unsteady"), "{:?}", judge("x (ms)", &two(7), &two(9)));
 }
 
 fn run(opts: &Opts) -> i32 {
@@ -1092,9 +1414,15 @@ fn run(opts: &Opts) -> i32 {
         finish(1);
     }));
     println!("machine: {}", machine());
+    let mut sums: Vec<u64> = Vec::new();
     for (label, path) in &opts.bins {
-        println!("{label}: {} bytes", std::fs::metadata(path).map_or(0, |m| m.size()));
+        let bytes = std::fs::read(path).unwrap();
+        // FNV-1a: to see which build it was, and that it wasn't another's.
+        let sum = bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x100_0000_01b3));
+        println!("{label}: {} bytes, {sum:016x}{}", bytes.len(), if sums.contains(&sum) { ", the SAME binary as one before: every verdict on it is chance" } else { "" });
+        sums.push(sum);
     }
+    let mut verdicts = Vec::new();
     let mut all: BTreeMap<&str, Vec<Vec<Got>>> = BTreeMap::new();
     for s in SCENARIOS.iter().filter(|s| opts.only.is_empty() || opts.only.iter().any(|o| o == s.name)) {
         if s.linux && !cfg!(target_os = "linux") {
@@ -1114,7 +1442,11 @@ fn run(opts: &Opts) -> i32 {
             eprint!(".");
         }
         eprintln!(" load {}", load_average());
-        report(opts, per);
+        verdicts.extend(report(opts, per));
+    }
+    if !verdicts.is_empty() {
+        println!("not noise, if a second run says the same:");
+        verdicts.iter().for_each(|v| println!("- {v}"));
     }
     if let Some(path) = &opts.json {
         let bins: Vec<&String> = opts.bins.iter().map(|(l, _)| l).collect();
@@ -1150,9 +1482,12 @@ fn median(v: &[f64]) -> f64 {
     if v.len().is_multiple_of(2) && !v.is_empty() { (v[v.len() / 2 - 1] + v[v.len() / 2]) / 2.0 } else { quantile(&v, 0.5) }
 }
 
-/// The 95% interval of `new / old`, as medians of rounds: resampled whole
-/// rounds, since samples within one aren't independent.
-fn interval(old: &[f64], new: &[f64]) -> (f64, f64) {
+/// `new / old` (for a share, `new - old`), as medians of rounds (for a share,
+/// means), and its 95% interval: resampled whole rounds, since samples within
+/// one aren't independent.
+fn interval(old: &[f64], new: &[f64], share: bool) -> (f64, (f64, f64)) {
+    let mid = |v: &[f64]| if share { v.iter().sum::<f64>() / v.len() as f64 } else { median(v) };
+    let by = |old: f64, new: f64| if share { new - old } else { new / old };
     let mut seed = 0x9e37_79b9_7f4a_7c15u64;
     let mut pick = |v: &[f64]| {
         let drawn: Vec<f64> = v
@@ -1164,48 +1499,116 @@ fn interval(old: &[f64], new: &[f64]) -> (f64, f64) {
                 v[(seed % v.len() as u64) as usize]
             })
             .collect();
-        median(&drawn)
+        mid(&drawn)
     };
-    let mut ratios: Vec<f64> = (0..2000).map(|_| pick(new) / pick(old)).collect();
-    ratios.sort_by(f64::total_cmp);
-    (quantile(&ratios, 0.025), quantile(&ratios, 0.975))
+    let mut drawn: Vec<f64> = (0..2000).map(|_| by(pick(old), pick(new))).collect();
+    drawn.sort_by(f64::total_cmp);
+    (by(mid(old), mid(new)), (quantile(&drawn, 0.025), quantile(&drawn, 0.975)))
 }
 
 /// Fewer rounds than this can't show their own spread, so they decide nothing.
 const ENOUGH: usize = 5;
-/// Two runs of one binary differ by this much for no reason.
+/// Two runs of one binary differ by this much for no reason: 2%, and 2
+/// points of a share.
 const SAME: f64 = 0.02;
+/// A round has a p99 of its own from so many samples.
+const TAIL: usize = 100;
+/// When one round's median is this many times another's, there are two kinds
+/// of sample in them and a median says nothing.
+const UNSTEADY: f64 = 3.0;
 
-/// How `new` compares with `old`, by round.
-fn against(old: &[f64], new: &[f64]) -> String {
-    let (ratio, (lo, hi)) = (median(new) / median(old), interval(old, new));
-    let word = if old.len().min(new.len()) < ENOUGH {
-        " too few rounds"
-    } else if !(lo.is_finite() && hi.is_finite()) || (lo <= 1.0 && hi >= 1.0) || (ratio - 1.0).abs() < SAME {
-        " noise"
-    } else {
-        ""
-    };
-    format!("×{ratio:.3} [{lo:.3}, {hi:.3}]{word}")
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Word {
+    Few,
+    Noise,
+    Better,
+    Worse,
 }
 
-fn report(opts: &Opts, per: &[Vec<Got>]) {
-    println!("\n| metric | | median | p99 | spread of rounds | n | against {} |\n|---|---|--:|--:|--:|--:|---|", opts.bins[0].0);
+#[derive(Debug)]
+struct Compared {
+    text: String,
+    word: Word,
+}
+
+/// How `new` compares with `old`, a number a round: as a ratio, or for a share
+/// of something, which can be nothing at all, as a difference.
+fn compare(old: &[f64], new: &[f64], share: bool) -> Compared {
+    let (by, (lo, hi)) = interval(old, new, share);
+    let none = if share { 0.0 } else { 1.0 };
+    let same = if share { 100.0 * SAME } else { SAME };
+    let word = if old.len().min(new.len()) < ENOUGH {
+        Word::Few
+    } else if !(lo.is_finite() && hi.is_finite()) {
+        // From nothing: a ratio with it is none.
+        if median(new) > median(old) { Word::Worse } else { Word::Noise }
+    } else if (lo <= none && hi >= none) || (by - none).abs() < same {
+        Word::Noise
+    } else if by < none {
+        Word::Better
+    } else {
+        Word::Worse
+    };
+    let text = if share { format!("{by:+.1} [{lo:+.1}, {hi:+.1}]") } else { format!("×{by:.3} [{lo:.3}, {hi:.3}]") };
+    Compared { text, word }
+}
+
+/// What `new` is against `old`, both as rounds of samples: the numbers, and
+/// the verdict in words. Every metric here is one to have less of.
+fn judge(metric: &str, old: &[Vec<f64>], new: &[Vec<f64>]) -> (String, String) {
+    let share = metric.ends_with("(%)");
+    let medians = |v: &[Vec<f64>]| -> Vec<f64> { v.iter().map(|r| median(r)).collect() };
+    let mid = compare(&medians(old), &medians(new), share);
+    let unsteady = [old, new].iter().any(|v| {
+        let m = medians(v);
+        let (lo, hi) = (m.iter().copied().fold(f64::INFINITY, f64::min), m.iter().copied().fold(0.0, f64::max));
+        v.iter().all(|r| r.len() >= TAIL) && hi > lo * UNSTEADY
+    });
+    let p99 = |v: &[Vec<f64>]| -> Vec<f64> {
+        let of = |r: &Vec<f64>| {
+            let mut r = r.clone();
+            r.sort_by(f64::total_cmp);
+            quantile(&r, 0.99)
+        };
+        v.iter().map(of).collect()
+    };
+    let tail = old.iter().chain(new).all(|r| r.len() >= TAIL).then(|| compare(&p99(old), &p99(new), false));
+    let numbers = match &tail {
+        Some(t) => format!("{} · p99 {}", mid.text, t.text),
+        None => mid.text.clone(),
+    };
+    let mid = if unsteady { None } else { Some(mid.word) };
+    let word = match (mid, tail.map(|t| t.word)) {
+        (_, Some(Word::Worse)) => "WORSE (p99)",
+        (Some(Word::Worse), _) => "WORSE",
+        (Some(Word::Few), _) => "too few rounds",
+        (Some(Word::Better), _) => "better",
+        (_, Some(Word::Better)) => "better (p99)",
+        (None, _) => "unsteady median: no verdict on it",
+        _ => "noise",
+    };
+    // Fewer frames may be fewer drawn, or fewer seen: neither good nor bad.
+    let word = if metric.contains("frames") && word != "noise" && word != "too few rounds" { "differs" } else { word };
+    (numbers, word.into())
+}
+
+fn report(opts: &Opts, per: &[Vec<Got>]) -> Vec<String> {
+    let mut verdicts = Vec::new();
+    println!("\n| metric | | median | p99 | spread of rounds | n | against {} | |\n|---|---|--:|--:|--:|--:|---|---|", opts.bins[0].0);
     let metrics: std::collections::BTreeSet<&String> = per.iter().flatten().flat_map(|g| g.keys()).collect();
     for m in metrics {
-        let rounds = |b: usize| -> Vec<f64> { per[b].iter().filter_map(|g| g.get(m)).map(|v| median(v)).collect() };
+        let rounds = |b: usize| -> Vec<Vec<f64>> { per[b].iter().filter_map(|g| g.get(m)).cloned().collect() };
         for (b, (label, _)) in opts.bins.iter().enumerate() {
-            let mut pooled: Vec<f64> = per[b].iter().filter_map(|g| g.get(m)).flatten().copied().collect();
+            let mut pooled: Vec<f64> = rounds(b).concat();
             pooled.sort_by(f64::total_cmp);
-            let mut by_round = rounds(b);
+            let mut by_round: Vec<f64> = rounds(b).iter().map(|r| median(r)).collect();
             by_round.sort_by(f64::total_cmp);
-            let against = if b == 0 {
-                String::new()
-            } else {
-                against(&rounds(0), &rounds(b))
-            };
+            let (numbers, word) = if b == 0 { Default::default() } else { judge(m, &rounds(0), &rounds(b)) };
+            if b > 0 && word != "noise" && !word.starts_with("unsteady") {
+                verdicts.push(format!("{label}: {m}: {word}, {numbers}"));
+            }
             println!(
-                "| {} | {label} | {:.3} | {:.3} | {:.3}–{:.3} | {} | {against} |",
+                "| {} | {label} | {:.3} | {:.3} | {:.3}–{:.3} | {} | {numbers} | {word} |",
                 if b == 0 { m } else { "" },
                 median(&pooled),
                 quantile(&pooled, 0.99),
@@ -1216,4 +1619,5 @@ fn report(opts: &Opts, per: &[Vec<Got>]) {
         }
     }
     println!();
+    verdicts
 }
