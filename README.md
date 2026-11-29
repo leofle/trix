@@ -846,7 +846,16 @@ cargo clippy --all-targets -- -D warnings
 
 CI runs all three on Linux and macOS for every pull request. There's no rustfmt config: don't run `cargo fmt` over the tree, which would reformat most of it.
 
+```sh
+cargo bench --bench e2e                  # startup, typing, floods, resizes, search, the CLI, idle CPU, memory
+benches/compare.sh origin/main           # this tree against another commit, their runs interleaved
+benches/compare.sh origin/main --only key,flood --rounds 20
 ```
+
+The benchmarks (`benches/e2e.rs`) run real release binaries in throwaway sandboxes, through a terminal of their own, with themselves as every agent: no workspace you have open is touched and no real agent runs. A time ends when what should be on screen is there and stays, and the searches and resizes also time the longest anyone had to wait for the server meanwhile. Each metric gets its median, p99 and spread. Against another commit it gets the ratio with its 95% interval (of the p99 too, where a round has 100 samples), and a verdict: `noise` when that can't tell the two apart, and never `better` when the p99 got worse. Two builds of the same source still differ in 2 to 6 of 100 such verdicts, and a full run has over 50 of them: a win counts once a second, independent run says the same. Compare on a quiet machine. The CPU and memory ones read `/proc`, so only on Linux.
+
+```
+benches/e2e.rs end-to-end benchmarks; compare.sh runs them against another commit
 src/main.rs    CLI, attach client, frame-paced server loop
 src/session.rs detach/attach and viewers: control socket, framing, remote ratatui backend
 src/search.rs  search across agent scrollbacks
