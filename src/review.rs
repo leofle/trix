@@ -259,7 +259,8 @@ fn remote_of(top: &Path) -> Option<String> {
 pub fn load(dir: &Path) -> Result<(Vec<File>, Vec<Line>), String> {
     let top = PathBuf::from(git(dir, &["rev-parse", "--show-toplevel"]).map_err(|_| "not a git repository".to_string())?);
     // No HEAD yet (a fresh repository): only untracked files to show.
-    let patch = git(&top, &["diff-index", "-p", "-M", "--no-color", "--no-ext-diff", "HEAD"]).unwrap_or_default();
+    // The flag for the submodules, see `DIFF_STAT`.
+    let patch = git(&top, &["--no-optional-locks", "diff-index", "-p", "-M", "--no-color", "--no-ext-diff", "HEAD"]).unwrap_or_default();
     let (mut files, mut lines) = parse(&patch);
     let others = git(&top, &["ls-files", "--others", "--exclude-standard", "-z"]).unwrap_or_default();
     for path in others.split('\0').filter(|p| !p.is_empty()) {
