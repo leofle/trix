@@ -1384,6 +1384,14 @@ fn check_the_statistics() {
     assert_eq!(compare(&[30.0; 6], &[30.5, 29.0, 31.0, 30.0, 29.5, 30.2], true).word, Noise, "a share that wobbles");
     assert_eq!((median(&[3.0, 1.0, 2.0]), median(&[4.0, 1.0, 3.0, 2.0])), (2.0, 2.5));
     assert_eq!((quantile(&[1.0, 2.0, 3.0, 4.0], 0.99), quantile(&[1.0, 2.0, 3.0, 4.0], 0.5)), (4.0, 2.0));
+    // A battery that fills is nothing, one that's low or takes over is.
+    let on = |source: &str, percent| Power { source: source.into(), percent, speed: "governor x".into() };
+    let wrong = |seen: &[Power], end: Power| Power::warnings(&on("mains", Some(50)), seen, &end).len();
+    assert_eq!(wrong(&[on("mains", Some(55))], on("mains", Some(60))), 0);
+    assert_eq!(wrong(&[on("battery", Some(50))], on("mains", Some(50))), 1, "taken over, and back by the end");
+    assert_eq!(wrong(&[], Power { speed: "governor y".into(), ..on("mains", Some(50)) }), 1);
+    assert_eq!(wrong(&[on("mains", Some(19))], on("mains", Some(25))), 1);
+    assert_eq!(wrong(&[], on("mains", None)), 0, "no battery");
     // Rounds of 250 samples: one in 33 of them 30 ms late moves no median.
     let round = |seed: usize, late: bool| -> Vec<f64> { (0..250).map(|i| 9.0 + ((i * 7 + seed) % 11) as f64 * 0.05 + if late && i % 33 == 5 { 30.0 } else { 0.0 }).collect() };
     let rounds = |late: bool| -> Vec<Vec<f64>> { (0..8).map(|r| round(r, late)).collect() };
@@ -1414,7 +1422,9 @@ fn run(opts: &Opts) -> i32 {
         eprintln!("{p}");
         finish(1);
     }));
+    let power = Power::now();
     println!("machine: {}", machine());
+    println!("power at the start: {power}");
     let mut sums: Vec<u64> = Vec::new();
     for (label, path) in &opts.bins {
         let bytes = std::fs::read(path).unwrap();
@@ -1423,7 +1433,7 @@ fn run(opts: &Opts) -> i32 {
         println!("{label}: {} bytes, {sum:016x}{}", bytes.len(), if sums.contains(&sum) { ", the SAME binary as one before: every verdict on it is chance" } else { "" });
         sums.push(sum);
     }
-    let mut verdicts = Vec::new();
+    let (mut verdicts, mut seen) = (Vec::new(), Vec::new());
     let mut all: BTreeMap<&str, Vec<Vec<Got>>> = BTreeMap::new();
     for s in SCENARIOS.iter().filter(|s| opts.only.is_empty() || opts.only.iter().any(|o| o == s.name)) {
         if s.linux && !cfg!(target_os = "linux") {
@@ -1441,6 +1451,7 @@ fn run(opts: &Opts) -> i32 {
                 per[b].push(got);
             }
             eprint!(".");
+            seen.push(Power::now());
         }
         eprintln!(" load {}", load_average());
         verdicts.extend(report(opts, per));
@@ -1449,12 +1460,90 @@ fn run(opts: &Opts) -> i32 {
         println!("not noise, if a second run says the same:");
         verdicts.iter().for_each(|v| println!("- {v}"));
     }
+    let end = Power::now();
+    println!("power at the end: {end}");
+    let warnings = Power::warnings(&power, &seen, &end);
+    for w in &warnings {
+        println!("WARNING: {w}");
+    }
     if let Some(path) = &opts.json {
         let bins: Vec<&String> = opts.bins.iter().map(|(l, _)| l).collect();
-        let json = serde_json::json!({"machine": machine(), "bins": bins, "rounds": all});
+        let json = serde_json::json!({"machine": machine(), "power": {"start": power.to_string(), "end": end.to_string(), "warnings": warnings}, "bins": bins, "rounds": all});
         std::fs::write(path, serde_json::to_vec_pretty(&json).unwrap()).unwrap();
     }
     finish(0)
+}
+
+/// What the machine runs on, and how fast it's set to go: numbers from two
+/// settings of it can't be compared.
+#[derive(Clone, PartialEq)]
+struct Power {
+    /// Of the kernel's: "mains" or "battery".
+    source: String,
+    percent: Option<u32>,
+    /// The governor, its preference, and the platform's profile.
+    speed: String,
+}
+
+/// A battery this low may slow the machine down by itself.
+const LOW: u32 = 20;
+
+impl Power {
+    fn now() -> Power {
+        let read = |p: &Path| std::fs::read_to_string(p).ok().map(|s| s.trim().to_string());
+        let (mut mains, mut percent, mut charging) = (None, None, None);
+        for s in std::fs::read_dir("/sys/class/power_supply").into_iter().flatten().flatten().map(|e| e.path()) {
+            // A mouse has a battery too, and a port says it has power.
+            if read(&s.join("scope")).is_some_and(|s| s == "Device") {
+                continue;
+            }
+            match read(&s.join("type")).as_deref() {
+                Some("Mains") => mains = Some(mains == Some(true) || read(&s.join("online")).is_some_and(|o| o == "1")),
+                Some("Battery") => {
+                    percent = read(&s.join("capacity")).and_then(|c| c.parse().ok()).or(percent);
+                    charging = read(&s.join("status")).map(|s| s != "Discharging").or(charging);
+                }
+                _ => {}
+            }
+        }
+        let source = match mains.or(charging) {
+            Some(true) => "mains",
+            Some(false) => "battery",
+            None => "power unknown",
+        };
+        let cpu = Path::new("/sys/devices/system/cpu/cpu0/cpufreq");
+        let speed = [cpu.join("scaling_governor"), cpu.join("energy_performance_preference"), "/sys/firmware/acpi/platform_profile".into()];
+        let speed: Vec<String> = speed.iter().zip(["governor", "preference", "profile"]).filter_map(|(p, n)| Some(format!("{n} {}", read(p)?))).collect();
+        Power { source: source.into(), percent, speed: if speed.is_empty() { "speed settings unknown".into() } else { speed.join(", ") } }
+    }
+
+    /// The same setting: a battery fills and empties meanwhile.
+    fn like(&self, o: &Power) -> bool {
+        (&self.source, &self.speed) == (&o.source, &o.speed)
+    }
+
+    /// What's wrong with the numbers of a run from `start` to `end`, between
+    /// which it was also seen as `seen`.
+    fn warnings(start: &Power, seen: &[Power], end: &Power) -> Vec<String> {
+        let mut w = Vec::new();
+        for p in seen.iter().chain([end]).filter(|p| !p.like(start)).take(1) {
+            w.push(format!("the power changed during the run, from {start} to {p}: its numbers are not all of one kind"));
+        }
+        if let Some(low) = seen.iter().chain([start, end]).filter_map(|p| p.percent).min().filter(|p| *p < LOW) {
+            w.push(format!("the battery was down to {low}%: under {LOW}% the machine may slow itself down"));
+        }
+        w
+    }
+}
+
+impl std::fmt::Display for Power {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{}", self.source)?;
+        if let Some(p) = self.percent {
+            write!(f, ", battery {p}%")?;
+        }
+        write!(f, ", {}", self.speed)
+    }
 }
 
 fn load_average() -> String {
