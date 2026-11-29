@@ -1242,7 +1242,7 @@ fn listing_json(app: &App, from: Option<u32>) -> String {
         .collect();
     let totals = JsonSpend::new(app, &app.totals(), app.config.cost.budget);
     let prices = JsonPrices::new(app);
-    let pending_restore = app.pending_restore.iter().flat_map(|p| &p.agents).map(|a| JsonPending { name: &a.name, cwd: a.cwd.display().to_string() }).collect();
+    let pending_restore = app.saved_unopened().map(|a| JsonPending { name: &a.name, cwd: a.cwd.display().to_string() }).collect();
     let now = std::time::SystemTime::now();
     let (idle, detached) = app.left_alone(now);
     let list = JsonList {

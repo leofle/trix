@@ -595,6 +595,10 @@ pub struct App {
     /// Saved workspace awaiting the human's restore / start-fresh answer.
     /// Kept in every save until then, so detaching first loses nothing.
     pub pending_restore: Option<Saved>,
+    /// Saved agents skipped during restore (folder missing or failed to start),
+    /// kept in snapshots so the next save doesn't forget them before their
+    /// folder comes back.
+    unrestored: Vec<SavedAgent>,
     /// While a close dialog is open: what its agents' worktrees came to.
     pub close_check: Option<CloseCheck>,
     next_check: u64,
@@ -714,6 +718,7 @@ impl App {
             codex_hint: false,
             out,
             pending_restore: state::load(),
+            unrestored: Vec::new(),
             close_check: None,
             next_check: 0,
             dialog_hidden: std::cell::Cell::new(false),
@@ -850,6 +855,7 @@ impl App {
                 crate::config::Restore::Always => self.restore_saved(),
                 crate::config::Restore::Never => {
                     self.pending_restore = None;
+                    self.unrestored.clear();
                     self.release_unheld_ports();
                     self.toast("starting fresh, as your settings say", ToastKind::Info);
                 }
@@ -860,6 +866,12 @@ impl App {
 
     // ───────────────────────────── restore ─────────────────────────────
 
+    /// Saved agents not open yet: either awaiting the restore prompt or
+    /// skipped / failed during restore.
+    pub fn saved_unopened(&self) -> impl Iterator<Item = &SavedAgent> {
+        self.pending_restore.iter().flat_map(|p| p.agents.iter()).chain(self.unrestored.iter())
+    }
+
     /// What a new server would need to rebuild this workspace.
     fn snapshot(&self) -> Saved {
         let mut agents = self.open_agents();
@@ -869,6 +881,11 @@ impl App {
         if let Some(p) = &self.pending_restore {
             agents.extend(p.agents.iter().cloned());
             grid |= p.grid;
+        }
+        for u in &self.unrestored {
+            if !agents.iter().any(|a| a.name == u.name && a.cwd == u.cwd) {
+                agents.push(u.clone());
+            }
         }
         Saved { grid, ..Saved::new(focus, agents) }
     }
@@ -954,9 +971,11 @@ impl App {
         for (i, s) in saved.agents.into_iter().enumerate() {
             let Some(kind) = Kind::from_label(&s.kind) else { continue };
             if !s.cwd.is_dir() {
-                skipped.push(s.name);
+                skipped.push(s.name.clone());
+                self.unrestored.push(s);
                 continue;
             }
+            let orig = s.clone();
             let pinned = s.pinned;
             let family = s.family.clone();
             let inherited: crate::usage::Spend = s.inherited.into_iter().collect();
@@ -987,10 +1006,10 @@ impl App {
             } else {
                 jobs.push((clone_spec(&spec), spec));
             }
-            notes.push((i, pinned, parked, resumes, inherited, family));
+            notes.push((i, pinned, parked, resumes, inherited, family, orig));
         }
         let started = self.start_all(jobs);
-        for ((i, pinned, parked, resumes, inherited, family), res) in notes.into_iter().zip(started) {
+        for ((i, pinned, parked, resumes, inherited, family, orig), res) in notes.into_iter().zip(started) {
             match res {
                 Ok(id) => {
                     restored += 1;
@@ -1013,7 +1032,10 @@ impl App {
                         focus = Some(at);
                     }
                 }
-                Err(e) => self.toast(format!("could not restore: {e}"), ToastKind::Bad),
+                Err(e) => {
+                    self.unrestored.push(orig);
+                    self.toast(format!("could not restore: {e}"), ToastKind::Bad);
+                }
             }
         }
         if let Some(f) = focus {
@@ -1051,7 +1073,11 @@ impl App {
         if self.holders_unseen() {
             return;
         }
-        let open = self.agents.iter().map(|a| self.specs.get(&a.id).map_or(a.cwd.clone(), |s| s.cwd.clone()));
+        let open = self
+            .agents
+            .iter()
+            .map(|a| self.specs.get(&a.id).map_or(a.cwd.clone(), |s| s.cwd.clone()))
+            .chain(self.unrestored.iter().map(|s| s.cwd.clone()));
         crate::worktree::keep_only(open.collect::<Vec<_>>());
     }
 
@@ -1520,7 +1546,7 @@ impl App {
                 continue;
             }
             let here = self.agents.iter().filter(|o| !ids.contains(&o.id)).filter(|o| self.specs.get(&o.id).is_some_and(|s| inside(&s.cwd, &tree)) || inside(&o.live_cwd(), &tree)).map(|o| o.name.clone()).collect();
-            let offered = self.pending_restore.iter().flat_map(|p| &p.agents).filter(|s| inside(&s.cwd, &tree)).map(|s| s.name.clone()).collect();
+            let offered = self.saved_unopened().filter(|s| inside(&s.cwd, &tree)).map(|s| s.name.clone()).collect();
             out.push(Left { tree, here, offered });
         }
         out
@@ -3446,6 +3472,7 @@ impl App {
                     Some(1) => {
                         self.modal = None;
                         self.pending_restore = None;
+                        self.unrestored.clear();
                         self.release_unheld_ports();
                         self.toast("starting fresh", ToastKind::Info);
                     }
@@ -3933,7 +3960,7 @@ impl App {
         let tree = git(&dir, &["rev-parse", "--show-toplevel"]).map_or_else(|| dir.clone(), PathBuf::from);
         let here = self.others_in(&tree, id);
         // What this session's unanswered restore offer would bring back here.
-        let offered: Vec<String> = self.pending_restore.iter().flat_map(|p| &p.agents).filter(|a| a.cwd.starts_with(&tree) || a.cwd.canonicalize().is_ok_and(|c| c.starts_with(&tree))).map(|a| a.name.clone()).collect();
+        let offered: Vec<String> = self.saved_unopened().filter(|a| a.cwd.starts_with(&tree) || a.cwd.canonicalize().is_ok_and(|c| c.starts_with(&tree))).map(|a| a.name.clone()).collect();
         let users = crate::worktree::users(&tree, &here, &offered);
         if !users.is_empty() {
             if let Some(Modal::Review(r)) = &mut self.modal {
@@ -7591,6 +7618,58 @@ mod tests {
         assert!(app.snapshot().grid);
         app.view = View::Focus;
         assert!(!app.snapshot().grid, "and forgotten once it's off");
+        for a in &app.agents {
+            a.shutdown();
+        }
+    }
+
+    #[test]
+    fn skipped_agents_during_restore_stay_in_snapshot() {
+        let mut app = test_app();
+        let gone = std::env::temp_dir().join(format!("trix-missing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&gone);
+        let ext = SavedAgent {
+            kind: "claude".into(),
+            name: "ext".into(),
+            cwd: gone.clone(),
+            command: Some("--model claude-opus-5-5".into()),
+            session: Some("11111111-2222-4333-8444-555555555555".into()),
+            pinned: true,
+            inherited: Vec::new(),
+            family: None,
+        };
+        let ok = SavedAgent {
+            kind: "shell".into(),
+            name: "ok".into(),
+            cwd: std::env::temp_dir(),
+            command: None,
+            session: None,
+            pinned: false,
+            inherited: Vec::new(),
+            family: None,
+        };
+        app.pending_restore = Some(crate::state::Saved::new(0, vec![ok, ext.clone()]));
+        app.config.workspace.restore = crate::config::Restore::Always;
+        app.on_attach(PathBuf::from("/"));
+
+        assert_eq!(app.agents.len(), 1);
+        assert!(app.toast.as_ref().is_some_and(|t| t.text.contains("skipped ext (folder gone)")));
+        let snap = app.snapshot();
+        assert_eq!(snap.agents.len(), 2, "the skipped agent must not be dropped from the next save");
+        let kept = snap.agents.iter().find(|a| a.name == "ext").expect("ext still saved");
+        assert_eq!((&kept.cwd, &kept.command, &kept.session, kept.pinned), (&ext.cwd, &ext.command, &ext.session, true));
+        assert_eq!(app.saved_unopened().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["ext"], "unrestored agents stay visible to worktree protection");
+
+        // If an agent with the same name and folder is opened again, snapshot() must not duplicate it.
+        std::fs::create_dir_all(&gone).unwrap();
+        let mut reopened = crate::agent::test_agent(Kind::Claude);
+        reopened.name = "ext".into();
+        reopened.cwd = gone.clone();
+        let id = reopened.id;
+        app.specs.insert(id, Spawn { kind: Kind::Claude, name: "ext".into(), cwd: gone.clone(), command: None, prompt: None, branch_note: None, resume: None, fork: false, runtime: Default::default() });
+        app.agents.push(reopened);
+        assert_eq!(app.snapshot().agents.iter().filter(|a| a.name == "ext").count(), 1, "reopened agent must not be duplicated in snapshot");
+        let _ = std::fs::remove_dir_all(&gone);
         for a in &app.agents {
             a.shutdown();
         }
