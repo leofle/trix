@@ -4452,7 +4452,7 @@ fn is_git_worktree(path: &Path) -> bool {
         return false;
     };
     let top = Path::new(&top);
-    top == path || top.canonicalize().ok() == path.canonicalize().ok()
+    top == path || matches!((top.canonicalize(), path.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
 /// `make_worktree`, a new branch starting at `base` (a commit) rather than
