@@ -204,7 +204,7 @@ pub fn assess(path: &Path) -> Result<Assessment, String> {
 
 pub fn assess_with(path: &Path, caps: Caps) -> Result<Assessment, String> {
     let top = PathBuf::from(git(path, &["rev-parse", "--show-toplevel"]).map_err(|_| "not a git repository".to_string())?);
-    let (staged, unstaged, untracked) = counts(&git(&top, &["--no-optional-locks", "status", "--porcelain", "--ignore-submodules=none"])?);
+    let (staged, unstaged, untracked) = counts(&git(&top, &["--no-optional-locks", "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"])?);
     let current = git(&top, &["branch", "--show-current"]).ok().filter(|b| !b.is_empty());
     let detached = current.is_none();
     let orphans = if detached { git(&top, &["rev-list", "--count", "HEAD", "--not", "--branches", "--remotes", "--tags"]).ok().and_then(|n| n.parse().ok()).unwrap_or(0) } else { 0 };
@@ -272,7 +272,7 @@ pub fn last_used(main: &Path, top: &Path) -> Option<std::time::SystemTime> {
 /// `pushed`: the branch of `a` that's been pushed, for what's said.
 pub fn remove(main: &Path, top: &Path, a: &Assessment, keep_branches: bool, pushed: Option<&str>) -> Result<String, String> {
     let unlocked = crate::worktree::unlock_at(main, top)?;
-    if let Err(e) = git(main, &["worktree", "remove", &top.display().to_string()]) {
+    if let Err(e) = git(main, &["-c", "status.showUntrackedFiles=normal", "worktree", "remove", &top.display().to_string()]) {
         // An older git won't remove an entry whose folder is gone: its own
         // folder in .git is all there is, and only that one goes.
         let pruned = !top.exists() && admin_dir(main, top).is_some_and(|d| std::fs::remove_dir_all(d).is_ok());
@@ -410,6 +410,23 @@ pub(crate) mod tests {
         assert_eq!(state(&wt, ALL), State::Unmerged { ahead: 2 });
         sh(&root, &["merge", "-q", "--no-ff", "-m", "merge", "trix/w"]);
         assert_eq!(state(&wt, ALL), State::Merged { into: "main".into(), how: Merged::Ancestor });
+    }
+
+    #[test]
+    fn untracked_files_are_seen_and_kept_even_when_git_hides_them() {
+        let (root, wt) = repo("hidden-untracked");
+        sh(&root, &["config", "status.showUntrackedFiles", "no"]);
+        let new_file = wt.join("new.rs");
+        std::fs::write(&new_file, "fn main() {}\n").unwrap();
+
+        let a = assess_with(&wt, ALL).unwrap();
+        assert_eq!(a.untracked, 1, "assess_with must ignore status.showUntrackedFiles=no");
+        assert!(a.keeps().is_some());
+
+        let err = remove(&root, &wt, &a, false, None).unwrap_err();
+        assert!(!err.is_empty());
+        assert!(new_file.exists(), "git worktree remove must not delete untracked files");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
