@@ -1420,7 +1420,6 @@ impl Agent {
                 self.set_state(State::Working, focused)
             }
             "PostToolUse" => {
-                self.pending_tool = None;
                 if self.state == State::Blocked {
                     let same = !tool.is_empty() && self.blocked_tool.as_deref() == Some(tool.as_str());
                     if !same && self.screen_question() {
@@ -1428,6 +1427,7 @@ impl Agent {
                     }
                     self.activity = format!("{tool} ✓");
                 }
+                self.pending_tool = None;
                 self.set_state(State::Working, focused)
             }
             // Grok's permission prompt carries a message, not a tool: show it as is.
@@ -1665,10 +1665,6 @@ impl Agent {
             }
         }
 
-        // Grok and Cursor ask only through their own prompt UI. Their prose
-        // ("would you like me to…?") at the end of a turn is not a prompt.
-        let screen_question = || if self.kind.prompts_only_on_screen() { self.screen_kind_prompt() } else { self.screen_needs_input() };
-
         if self.hooked {
             // `SessionStart` comes before the trust-this-folder dialog, and no
             // hook reports the dialog. Before the first turn, the screen is
@@ -1678,7 +1674,7 @@ impl Agent {
                 && !self.turn_seen
                 && quiet > Duration::from_millis(800)
                 && self.state_since.elapsed() > Duration::from_secs(1)
-                && screen_question()
+                && self.screen_question()
             {
                 self.activity = "waiting for an answer".into();
                 return self.set_state(State::Blocked, focused);
@@ -1687,7 +1683,7 @@ impl Agent {
             // silence means the turn was interrupted without a Stop hook.
             // OpenCode reports an interrupted turn itself.
             if self.state == State::Working && quiet > Duration::from_secs(6) && self.kind != Kind::OpenCode {
-                if screen_question() {
+                if self.screen_question() {
                     self.activity = "waiting for an answer".into();
                     return self.set_state(State::Blocked, focused);
                 }
@@ -1702,7 +1698,7 @@ impl Agent {
                 return self.set_state(State::Idle, focused);
             }
             // OpenCode reports the answer, and redraws while it waits.
-            if self.state == State::Blocked && busy && self.kind != Kind::OpenCode && !screen_question() {
+            if self.state == State::Blocked && busy && self.kind != Kind::OpenCode && !self.screen_question() {
                 return self.set_state(State::Working, focused);
             }
             // Denied / cancelled a prompt: no PostToolUse or Stop follows, and
@@ -1712,7 +1708,7 @@ impl Agent {
             if self.state == State::Blocked
                 && self.dismissed_at.is_some_and(|t| t > self.state_since && t.elapsed() > Duration::from_secs(2))
                 && quiet > Duration::from_secs(2)
-                && !screen_question()
+                && !self.screen_question()
             {
                 self.activity = "dismissed".into();
                 return self.set_state(State::Idle, focused);
@@ -1722,7 +1718,7 @@ impl Agent {
 
         match self.state {
             State::Working if !busy && quiet > Duration::from_millis(1500) => {
-                if screen_question() {
+                if self.screen_question() {
                     self.activity = "waiting for an answer".into();
                     self.set_state(State::Blocked, focused)
                 } else {
@@ -1738,13 +1734,13 @@ impl Agent {
                     }
                 }
             }
-            State::Blocked if busy && !screen_question() => {
+            State::Blocked if busy && !self.screen_question() => {
                 self.activity = "working".into();
                 self.set_state(State::Working, focused)
             }
             // Unhooked agents only become blocked from what the screen shows,
             // so once the prompt is gone and output settles, they're not.
-            State::Blocked if quiet > Duration::from_secs(2) && !screen_question() => {
+            State::Blocked if quiet > Duration::from_secs(2) && !self.screen_question() => {
                 self.activity = "idle".into();
                 self.set_state(State::Idle, focused)
             }
@@ -1761,7 +1757,7 @@ impl Agent {
                 self.set_state(State::Working, focused)
             }
             State::Idle | State::Done if quiet > Duration::from_millis(800) && self.kind.is_agent() => {
-                if self.state != State::Blocked && screen_question() && self.state_since.elapsed() > Duration::from_secs(1) {
+                if self.state != State::Blocked && self.screen_question() && self.state_since.elapsed() > Duration::from_secs(1) {
                     self.activity = "waiting for an answer".into();
                     self.set_state(State::Blocked, focused)
                 } else {
