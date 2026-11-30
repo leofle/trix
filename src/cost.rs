@@ -37,6 +37,10 @@ impl Price {
     pub const fn openai(input: f64, output: f64, cache_read: f64) -> Price {
         Price { input, output, cache_read, cache_write: input, cache_write_1h: input }
     }
+    /// Google's: a cache write is plain input.
+    pub const fn gemini(input: f64, output: f64, cache_read: f64) -> Price {
+        Price { input, output, cache_read, cache_write: input, cache_write_1h: input }
+    }
 
     fn of(&self, t: &Tokens) -> f64 {
         (t.input as f64 * self.input
@@ -77,8 +81,9 @@ pub fn tier(tokens: u64) -> u32 {
 /// A model's name, its price, and its prices past prompt sizes.
 type BuiltIn = (&'static str, Price, &'static [(u32, Price)]);
 
-/// List prices, from Anthropic's model table (November 2026) and for the
-/// GPT-5 Codex models: what trix uses with no live list.
+/// List prices, from Anthropic's model table (November 2026), Google's
+/// Gemini API (for Antigravity), and for the GPT-5 Codex models: what trix
+/// uses with no live list.
 const PRICES: &[BuiltIn] = &[
     ("claude-fable-5-2", Price::claude(8.0, 40.0, 0.20), &[]),
     ("claude-mythos-5-2", Price::claude(8.0, 40.0, 0.20), &[]),
@@ -103,6 +108,20 @@ const PRICES: &[BuiltIn] = &[
     ("claude-haiku-5-5", Price::claude(0.10, 0.50, 0.01), &[(100, Price::claude(0.50, 2.50, 0.05))]),
     ("claude-haiku-4-5", Price::claude(1.0, 5.0, 0.10), &[]),
     ("claude-3-5-haiku", Price::claude(0.80, 4.0, 0.08), &[]),
+    ("gemini-4-carbon", Price::gemini(4.0, 20.0, 0.20), &[]),
+    ("gemini-4-argon", Price::gemini(4.0, 20.0, 0.20), &[]),
+    ("gemini-4-neon", Price::gemini(3.0, 15.0, 0.15), &[]),
+    ("gemini-4-hydrogen", Price::gemini(1.50, 7.50, 0.075), &[]),
+    ("gemini-3.8-flash", Price::gemini(0.75, 3.75, 0.075), &[]),
+    ("gemini-3.7-flash", Price::gemini(0.75, 3.75, 0.075), &[]),
+    ("gemini-3.6-flash", Price::gemini(0.75, 3.75, 0.075), &[]),
+    ("gemini-3.5-flash", Price::gemini(1.50, 9.0, 0.15), &[]),
+    ("gemini-3.5-flash-lite", Price::gemini(0.30, 2.50, 0.03), &[]),
+    ("gemini-3.1-pro", Price::gemini(2.0, 12.0, 0.20), &[(200, Price::gemini(4.0, 18.0, 0.40))]),
+    ("gemini-3.1-flash-lite", Price::gemini(0.25, 1.50, 0.025), &[]),
+    ("gemini-2.5-pro", Price::gemini(1.25, 10.0, 0.125), &[(200, Price::gemini(2.50, 15.0, 0.25))]),
+    ("gemini-2.5-flash", Price::gemini(0.30, 2.50, 0.03), &[]),
+    ("gemini-2.5-flash-lite", Price::gemini(0.10, 0.40, 0.01), &[]),
     ("gpt-5.3-codex", Price::openai(1.75, 14.0, 0.175), &[]),
     ("gpt-5.2-codex", Price::openai(1.75, 14.0, 0.175), &[]),
     ("gpt-5.2", Price::openai(1.75, 14.0, 0.175), &[]),
@@ -114,10 +133,12 @@ const PRICES: &[BuiltIn] = &[
 
 /// A model's name as price lists file it, so the names agents log and the
 /// names a list uses meet: lowercase, without a provider (`anthropic/`,
-/// `openai/`, Bedrock's `us.anthropic.`), Claude's `[1m]` variant, a
-/// version or region (`@20251101`, `-v1:0`) or a date
-/// (`-20250929`, `-2025-08-07`). `claude-opus-5-5` stays itself, not
-/// `claude-opus-5`: only a whole date goes.
+/// `openai/`, `gemini/`, Bedrock's `us.anthropic.`), Claude's `[1m]`
+/// variant, a version or region (`@20251101`, `-v1:0`), a date
+/// (`-20250929`, `-2025-08-07`), Antigravity's thinking/effort suffix
+/// (`-low`, `-medium`, `-high`, `-xhigh`, `-minimal`, `-thinking`) or
+/// `-preview`. `claude-opus-5-5` stays itself, not `claude-opus-5`: only a
+/// whole date goes.
 pub fn canon(name: &str) -> String {
     let mut m = name.trim().to_ascii_lowercase().replace("[1m]", "");
     if let Some(i) = m.rfind('/') {
@@ -143,6 +164,15 @@ pub fn canon(name: &str) -> String {
         && d.len() == 8
         && digits(d)
     {
+        m.truncate(rest.len());
+    }
+    for suffix in ["-xhigh", "-high", "-medium", "-low", "-minimal", "-thinking"] {
+        if let Some(rest) = m.strip_suffix(suffix) {
+            m.truncate(rest.len());
+            break;
+        }
+    }
+    if let Some(rest) = m.strip_suffix("-preview") {
         m.truncate(rest.len());
     }
     m
@@ -250,6 +280,12 @@ mod tests {
             ("gpt-6.1-sol", "gpt-6.1-sol"),
             ("gpt-4o-mini-2024-07-18", "gpt-4o-mini"),
             ("claude-3-5-haiku-latest", "claude-3-5-haiku-latest"),
+            ("gemini/gemini-4-neon", "gemini-4-neon"),
+            ("gemini-4-neon-medium", "gemini-4-neon"),
+            ("gemini-4-carbon-xhigh", "gemini-4-carbon"),
+            ("gemini/gemini-3.1-pro-preview", "gemini-3.1-pro"),
+            ("gemini-3.1-pro-preview-high", "gemini-3.1-pro"),
+            ("claude-opus-5-5-thinking", "claude-opus-5-5"),
         ] {
             assert_eq!(canon(name), want, "{name}");
         }
@@ -269,6 +305,10 @@ mod tests {
         assert_eq!(price("claude-sonnet-5-5[1m]", &none, None).map(|(p, s)| (p.base.cache_read, s)), Some((0.10, Source::BuiltIn)));
         assert_eq!(input("claude-opus-5-6", &none), None, "a newer model isn't guessed at");
         assert_eq!(price("gpt-5.1-codex", &none, None).map(|(p, _)| p.base.cache_read), Some(0.125));
+        assert_eq!(input("gemini-4-neon-medium", &none), Some(3.0));
+        assert_eq!(price("gemini-4-carbon-high", &none, None).map(|(p, _)| (p.base.input, p.base.output, p.base.cache_read)), Some((4.0, 20.0, 0.20)));
+        assert_eq!(price("gemini-3.1-pro-preview-low", &none, None).map(|(p, _)| (p.base.input, p.at(200).input)), Some((2.0, 4.0)));
+        assert_eq!(input("claude-sonnet-5-5-thinking", &none), Some(2.0));
         assert_eq!(input("gpt-6.1-sol", &none), None);
         let own = BTreeMap::from([("gpt-6".to_string(), Price::openai(2.0, 10.0, 0.1)), ("gpt-6.1-sol".to_string(), Price::openai(3.0, 10.0, 0.1))]);
         assert_eq!(input("gpt-6.1-sol", &own), Some(3.0), "the exact name");

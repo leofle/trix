@@ -1,15 +1,17 @@
 //! Context gauge and token counts: how full each agent's context window is,
 //! and how many tokens it has used.
 //!
-//! Claude and Codex both log every turn's token usage in their conversation
-//! file. A background thread follows those files, reading only what was
-//! appended since the last look, and reports each agent's latest figure and
-//! its running total (priced in `cost.rs`).
+//! Claude, Codex and Antigravity log every turn's token usage in their
+//! conversation file. A background thread follows those files, reading only
+//! what was appended since the last look, and reports each agent's latest
+//! figure and its running total (priced in `cost.rs`).
 //!
 //! - Codex logs the window too (`model_context_window`), so its gauge is exact.
 //! - Claude doesn't. trix assumes 200K, and learns 1M for a model once any of
 //!   its conversations goes past 200K without being compacted (remembered in
 //!   prefs.json). `TRIX_CLAUDE_CONTEXT=<tokens>` sets it outright.
+//! - Antigravity doesn't log the window either: Gemini models use 1M, and
+//!   Claude models running in Antigravity follow Claude's rule above.
 
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -239,6 +241,55 @@ pub fn codex_line(v: &Value) -> Option<(u64, u64)> {
     Some((used, window))
 }
 
+/// The latest usage in an Antigravity transcript line: (tokens in context,
+/// model).
+pub fn antigravity_line(v: &Value) -> Option<(u64, String)> {
+    if v.get("type")?.as_str()? != "PLANNER_RESPONSE" {
+        return None;
+    }
+    let model = v.get("model")?.as_str()?;
+    let n = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0);
+    let used = n("input_tokens") + n("cache_read_tokens") + n("cache_write_tokens") + n("output_tokens");
+    (used > 0).then(|| (used, model.to_string()))
+}
+
+/// An Antigravity transcript line's model call, to count: its step index,
+/// how it's priced and its tokens.
+pub fn antigravity_spend(v: &Value) -> Option<(Option<String>, Bucket, Tokens)> {
+    if v.get("type")?.as_str()? != "PLANNER_RESPONSE" {
+        return None;
+    }
+    let model = v.get("model")?.as_str()?;
+    let n = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0);
+    let t = Tokens {
+        input: n("input_tokens"),
+        cache_write_5m: n("cache_write_tokens"),
+        cache_write_1h: 0,
+        cache_read: n("cache_read_tokens"),
+        output: n("output_tokens"),
+    };
+    if t.total() == 0 {
+        return None;
+    }
+    let bucket = Bucket {
+        model: model.to_string(),
+        fast: false,
+        prompt: crate::cost::tier(t.input + t.cache_write() + t.cache_read),
+    };
+    let id = v.get("step_index").and_then(Value::as_u64).map(|s| format!("step:{s}"));
+    Some((id, bucket, t))
+}
+
+/// Antigravity's window for `model`: Claude models follow `claude_window`,
+/// Gemini and other Antigravity models have a 1M context window.
+pub fn antigravity_window(model: &str, used: u64, overridden: Option<u64>, learned: &BTreeMap<String, u64>) -> (u64, bool) {
+    if model.to_ascii_lowercase().contains("claude-") {
+        claude_window(model, used, overridden, learned)
+    } else {
+        (LONG.max(used), false)
+    }
+}
+
 /// Claude's window for `model`: an override, the `[1m]` variant, what this
 /// model was seen to hold before, or the standard 200K. Past 200K means 1M:
 /// there's nothing in between.
@@ -261,6 +312,7 @@ struct Log {
     partial: Vec<u8>,
     claude: Option<(u64, String)>,
     codex: Option<(u64, u64)>,
+    antigravity: Option<(u64, String)>,
     /// Every turn's tokens so far.
     spend: Spend,
     /// Claude: each message's tokens as counted, so a message logged again
@@ -315,7 +367,7 @@ impl Log {
     fn line(&mut self, line: &[u8]) {
         // Most of a log is messages and tool output: only usage is parsed.
         let has = |w: &[u8]| line.windows(w.len()).any(|x| x == w);
-        if !has(b"usage") && !has(b"turn_context") {
+        if !has(b"usage") && !has(b"turn_context") && !has(b"PLANNER_RESPONSE") {
             return;
         }
         let Ok(v) = serde_json::from_slice::<Value>(line) else { return };
@@ -323,10 +375,12 @@ impl Log {
             self.claude = Some(c);
         } else if let Some(c) = codex_line(&v) {
             self.codex = Some(c);
+        } else if let Some(c) = antigravity_line(&v) {
+            self.antigravity = Some(c);
         }
-        let at = v.get("timestamp").and_then(Value::as_str).and_then(crate::ledger::parse_time).unwrap_or_else(crate::prices::now);
-        if let Some((id, bucket, t)) = claude_spend(&v) {
-            // What this line adds: a message logged again adds only what grew.
+        let at = v.get("timestamp").or_else(|| v.get("created_at")).and_then(Value::as_str).and_then(crate::ledger::parse_time).unwrap_or_else(crate::prices::now);
+        if let Some((id, bucket, t)) = claude_spend(&v).or_else(|| antigravity_spend(&v)) {
+            // What this line adds: a message or step logged again adds only what grew.
             let mut new = t;
             if let Some(id) = id
                 && let Some((b, old)) = self.messages.insert(id, (bucket.clone(), t))
@@ -379,6 +433,16 @@ fn claude_dir() -> PathBuf {
 
 fn codex_dir() -> PathBuf {
     std::env::var_os("CODEX_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".codex"))
+}
+
+fn antigravity_dir() -> PathBuf {
+    home().join(".gemini/antigravity-cli")
+}
+
+/// `<antigravity>/brain/<session>/.system_generated/logs/transcript.jsonl`.
+fn find_antigravity(root: &Path, session: &str) -> Option<PathBuf> {
+    let p = root.join("brain").join(session).join(".system_generated/logs/transcript.jsonl");
+    p.is_file().then_some(p)
 }
 
 /// `<claude>/projects/<any project>/<session>.jsonl`.
@@ -453,6 +517,7 @@ fn locate(t: &Target) -> Option<PathBuf> {
     match t.kind {
         Kind::Claude => find_claude(&claude_dir(), s),
         Kind::Codex => find_codex(&codex_dir(), s),
+        Kind::Antigravity => find_antigravity(&antigravity_dir(), s),
         _ => None,
     }
 }
@@ -532,7 +597,7 @@ pub fn spawn_watcher(targets: Targets, tx: Sender<AppEvent>) {
             sent.retain(|id, _| list.iter().any(|t| t.id == *id));
             sent_spend.retain(|id, _| list.iter().any(|t| t.id == *id));
             missed.retain(|id, _| list.iter().any(|t| t.id == *id));
-            for t in list.iter().filter(|t| matches!(t.kind, Kind::Claude | Kind::Codex)) {
+            for t in list.iter().filter(|t| matches!(t.kind, Kind::Claude | Kind::Codex | Kind::Antigravity)) {
                 let key = t.transcript.as_ref().map(|p| p.display().to_string()).or_else(|| t.session.clone());
                 let stale = logs.get(&t.id).is_none_or(|w| w.key != key || !w.log.path.is_file());
                 if stale {
@@ -561,6 +626,10 @@ pub fn spawn_watcher(targets: Targets, tx: Sender<AppEvent>) {
                 let log = &w.log;
                 let ctx = match t.kind {
                     Kind::Codex => log.codex.map(|(used, window)| Context { used, window, exact: true }),
+                    Kind::Antigravity => log.antigravity.as_ref().map(|(used, model)| {
+                        let (window, exact) = antigravity_window(model, *used, overridden, &learned);
+                        Context { used: *used, window, exact }
+                    }),
                     _ => log.claude.as_ref().map(|(used, model)| {
                         let (window, exact) = claude_window(model, *used, overridden, &learned);
                         if !exact && window > learned.get(model).copied().unwrap_or(STANDARD) {
@@ -813,7 +882,46 @@ mod tests {
         std::fs::write(d.join("rollout-2026-11-11T15-19-07-01a1-thread.jsonl"), "").unwrap();
         assert_eq!(find_codex(&root, "01a1-thread"), Some(d.join("rollout-2026-11-11T15-19-07-01a1-thread.jsonl")));
         assert_eq!(find_codex(&root, "thread"), None, "the whole id, not a suffix of it");
+        let a = root.join("brain/7fa30dab/.system_generated/logs");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::write(a.join("transcript.jsonl"), "").unwrap();
+        assert_eq!(find_antigravity(&root, "7fa30dab"), Some(a.join("transcript.jsonl")));
+        assert_eq!(find_antigravity(&root, "nope"), None);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn antigravity_turns_count_and_update_context() {
+        let dir = tmp();
+        let path = dir.join("transcript.jsonl");
+        let turn = |step: u64, model: &str, input: u64, cached: u64, output: u64, at: &str| {
+            json!({"step_index": step, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+                "created_at": at, "model": model, "input_tokens": input, "cache_read_tokens": cached, "output_tokens": output})
+        };
+        let text = [
+            json!({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "hi"}),
+            turn(1, "gemini-4-neon-medium", 10_000, 0, 300, "2026-11-29T23:35:13Z"),
+            turn(4, "gemini-4-neon-medium", 3_500, 10_000, 150, "2026-11-29T23:35:20Z"),
+            // A step logged again replaces itself instead of double-counting.
+            turn(4, "gemini-4-neon-medium", 3_500, 10_000, 200, "2026-11-29T23:35:21Z"),
+        ]
+        .iter()
+        .map(line)
+        .collect::<String>();
+        std::fs::write(&path, text).unwrap();
+        let mut log = Log::new(path);
+        log.advance();
+        assert_eq!(log.antigravity, Some((13_700, "gemini-4-neon-medium".into())));
+        let b = Bucket { model: "gemini-4-neon-medium".into(), fast: false, prompt: 0 };
+        assert_eq!(log.spend.get(&b), Some(&Tokens { input: 13_500, cache_read: 10_000, output: 500, ..Default::default() }));
+        let read = log.take(0);
+        assert_eq!(read.entries.len(), 3);
+        assert_eq!(read.entries[0].at, crate::ledger::parse_time("2026-11-29T23:35:13Z").unwrap());
+        assert_eq!(read.entries[2].tokens.output, 50, "only what grew");
+        let none = BTreeMap::new();
+        assert_eq!(antigravity_window("gemini-4-neon-medium", 13_700, None, &none), (1_000_000, false));
+        assert_eq!(antigravity_window("claude-opus-5-5-thinking", 50_000, None, &none), (200_000, false));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

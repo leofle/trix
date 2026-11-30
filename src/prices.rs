@@ -2,10 +2,11 @@
 //! day in the background and kept on disk, so new models and price changes
 //! reach trix without a new release.
 //!
-//! - The list is USD per token, by model; trix keeps Anthropic's and
-//!   OpenAI's own entries (not Bedrock's, Azure's or a reseller's) and files
-//!   them by `cost::canon`, so `anthropic/claude-opus-5-5` and a dated id
-//!   meet the name an agent logs.
+//! - The list is USD per token, by model; trix keeps Anthropic's, OpenAI's
+//!   and Google Gemini's own entries (not Bedrock's, Azure's, Vertex AI's or
+//!   a reseller's) and files them by `cost::canon`, so
+//!   `anthropic/claude-opus-5-5`, `gemini/gemini-4-neon` and a dated id meet
+//!   the name an agent logs.
 //! - The cache is `$XDG_CACHE_HOME/trix/prices.json` (`~/.cache/trix`): the
 //!   prices trix read from the list, the URL and when. A download that fails
 //!   or doesn't read as a price list leaves the last good one in place.
@@ -123,7 +124,7 @@ pub fn parse(bytes: &[u8], url: &str, fetched_at: u64) -> Result<Live, String> {
         let Some(e) = e.as_object() else { continue };
         let anthropic = match e.get("litellm_provider").and_then(Value::as_str) {
             Some("anthropic") => true,
-            Some("openai") => false,
+            Some("openai") | Some("gemini") => false,
             _ => continue,
         };
         let Some(t) = entry(e, anthropic) else { continue };
@@ -134,7 +135,7 @@ pub fn parse(bytes: &[u8], url: &str, fetched_at: u64) -> Result<Live, String> {
         }
     }
     if models.len() < AT_LEAST {
-        return Err(format!("not a price list: {} Anthropic or OpenAI models in it", models.len()));
+        return Err(format!("not a price list: {} Anthropic, OpenAI or Gemini models in it", models.len()));
     }
     Ok(Live { url: url.into(), fetched_at, models: models.into_iter().map(|(k, (_, t))| (k, t)).collect() })
 }
@@ -238,6 +239,10 @@ mod tests {
                 "input_cost_per_token_above_272k_tokens": 4e-6, "output_cost_per_token_above_272k_tokens": 1.5e-5, "cache_read_input_token_cost_above_272k_tokens": 2e-7,
                 "cache_creation_input_token_cost_above_12hr_above_272k_tokens": 1e-5, "input_cost_per_token_priority": 1.0},
             "gpt-5-codex": {"litellm_provider": "openai", "input_cost_per_token": 1.25e-6, "output_cost_per_token": 1e-5},
+            "gemini/gemini-4-neon": {"litellm_provider": "gemini", "input_cost_per_token": 3e-6, "output_cost_per_token": 1.5e-5, "cache_read_input_token_cost": 1.5e-7},
+            "vertex_ai/gemini-4-neon": {"litellm_provider": "vertex_ai", "input_cost_per_token": 9e-6, "output_cost_per_token": 9e-5},
+            "gemini/gemini-3.1-pro-preview": {"litellm_provider": "gemini", "input_cost_per_token": 2e-6, "output_cost_per_token": 1.2e-5, "cache_read_input_token_cost": 2e-7,
+                "input_cost_per_token_above_200k_tokens": 4e-6, "output_cost_per_token_above_200k_tokens": 1.8e-5, "cache_read_input_token_cost_above_200k_tokens": 4e-7},
             "openai/gpt-image-1.5": {"litellm_provider": "openai", "input_cost_per_image": 0.01},
         });
         for i in 0..AT_LEAST {
@@ -266,6 +271,10 @@ mod tests {
         assert!(close(sol.above[0].1.input, 4.0) && close(sol.above[0].1.cache_read, 0.2) && close(sol.above[0].1.cache_write, 4.0), "the tier's own input");
         let codex = &l.get("gpt-5-codex").unwrap().base;
         assert!(close(codex.cache_read, 1.25), "no cached rate: no discount");
+        let neon = &l.get("gemini-4-neon").unwrap().base;
+        assert!(close(neon.input, 3.0) && close(neon.output, 15.0) && close(neon.cache_read, 0.15) && close(neon.cache_write, 3.0), "Google Gemini's, not Vertex AI's: {neon:?}");
+        let pro = l.get("gemini-3.1-pro").unwrap();
+        assert!(close(pro.base.input, 2.0) && close(pro.at(200).input, 4.0) && close(pro.at(200).output, 18.0) && close(pro.at(200).cache_read, 0.4), "Gemini 3.1 Pro's >200K tier: {pro:?}");
         assert!(l.get("gpt-image-1.5").is_none() && l.get("sample_spec").is_none(), "not priced per token");
         assert_eq!((l.url.as_str(), l.fetched_at), ("u", 7));
     }
