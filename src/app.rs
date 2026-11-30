@@ -2030,26 +2030,38 @@ impl App {
         let kind = f.kind;
         // A relative path starts where the form opened, as its completions do.
         let mut cwd = f.folders.resolve(&f.dir.text);
-        let chosen = cwd.clone();
+        let mut chosen = cwd.clone();
         if f.dir.text.trim().is_empty() {
             f.error = Some("folder not found: ".into());
             return;
         }
         if !cwd.is_dir() {
-            // A file there can't become a folder: say so, offer nothing.
-            if cwd.exists() {
+            // A file (or broken symlink) there can't become a folder: say so, offer nothing.
+            if cwd.symlink_metadata().is_ok() {
                 f.error = Some(format!("not a folder: {}", f.dir.text));
                 return;
             }
-            if f.create.as_ref() != Some(&cwd) {
-                f.error = Some(format!("folder not found: {} · enter again to create it", f.dir.text));
-                f.create = Some(cwd);
-                return;
-            }
-            f.create = None;
-            if let Err(e) = std::fs::create_dir_all(&cwd) {
-                f.error = Some(format!("could not create {}: {e}", f.dir.text));
-                return;
+            if f.worktree {
+                // Editing Folder from `<repo>/.trix/worktrees/<old>` to `<repo>/.trix/worktrees/<new>`
+                // means creating that worktree in `<repo>`, not an empty plain folder there first.
+                if let Some(repo) = worktree_repo(&cwd) {
+                    cwd = repo.clone();
+                    chosen = repo;
+                } else {
+                    f.error = Some(format!("folder not found: {} — worktree needs an existing git repository", f.dir.text));
+                    return;
+                }
+            } else {
+                if f.create.as_ref() != Some(&cwd) {
+                    f.error = Some(format!("folder not found: {} · enter again to create it", f.dir.text));
+                    f.create = Some(cwd);
+                    return;
+                }
+                f.create = None;
+                if let Err(e) = std::fs::create_dir_all(&cwd) {
+                    f.error = Some(format!("could not create {}: {e}", f.dir.text));
+                    return;
+                }
             }
         }
         if kind == Kind::Custom && f.args.text.trim().is_empty() {
@@ -4449,6 +4461,14 @@ pub fn main_checkout(dir: &Path) -> Option<PathBuf> {
 /// Where the worktree called `name` lives in the checkout at `root`.
 fn worktree_path(root: &Path, name: &str) -> PathBuf {
     root.join(".trix/worktrees").join(worktree_name(name))
+}
+
+/// The checkout a planned trix worktree path (`<repo>/.trix/worktrees/<name>`)
+/// belongs to, when `<repo>` exists on disk.
+fn worktree_repo(path: &Path) -> Option<PathBuf> {
+    let dir = path.parent().filter(|p| p.ends_with(".trix/worktrees"))?;
+    let repo = dir.parent()?.parent()?;
+    repo.is_dir().then(|| repo.to_path_buf())
 }
 
 /// Create `<repo>/.trix/worktrees/<name>` on branch `trix/<name>`. The flag
@@ -6871,10 +6891,71 @@ mod tests {
         enter(&mut app);
         enter(&mut app);
         assert!(error(&app).unwrap().starts_with("not a folder"));
+        // A broken symlink in the way is also no folder to make.
+        let link = root.join("dangling");
+        std::os::unix::fs::symlink(root.join("missing-target"), &link).unwrap();
+        app.modal = Some(Modal::New(NewForm { kind: Kind::Custom, main: Vec::new(), more: false, field: 0, top: Default::default(), name: TextInput::new("mk3"), name_touched: true, dir: TextInput::new(&link.display().to_string()), folders: Folders::new(root.clone(), Vec::new(), ""), prompt: TextInput::default(), worktree: false, args: TextInput::new("exec sleep 60"), error: None, skip_setup: false, create: None }));
+        enter(&mut app);
+        assert!(error(&app).unwrap().starts_with("not a folder"));
         for a in &app.agents {
             a.shutdown();
         }
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn worktree_form_handles_missing_folders_without_empty_dirs() {
+        let mut app = test_app();
+        let repo = repo_with_setup("wt-missing-folder");
+        // No .trix.toml trust prompt for this test.
+        let _ = std::fs::remove_file(repo.join(".trix.toml"));
+        let enter = |app: &mut App| app.modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let error = |app: &App| match &app.modal {
+            Some(Modal::New(f)) => f.error.clone(),
+            _ => None,
+        };
+
+        // 1. Editing Folder to `<repo>/.trix/worktrees/<new>` with worktree on
+        //    creates the real git worktree directly instead of making an empty
+        //    non-worktree folder first.
+        let planned = repo.join(".trix/worktrees/fresh-wt");
+        app.modal = Some(Modal::New(NewForm {
+            kind: Kind::Custom,
+            main: Vec::new(),
+            more: false,
+            field: 1,
+            top: Default::default(),
+            name: TextInput::new("fresh-wt"),
+            name_touched: false,
+            dir: TextInput::new(&planned.display().to_string()),
+            folders: Folders::new(repo.clone(), Vec::new(), ""),
+            prompt: TextInput::default(),
+            worktree: true,
+            args: TextInput::new("exec sleep 60"),
+            error: None,
+            skip_setup: false,
+            create: None,
+        }));
+        enter(&mut app);
+        assert!(app.modal.is_none(), "expected launch, got error: {:?}", error(&app));
+        assert!(is_git_worktree(&planned), "created a real git worktree");
+        assert_eq!(app.agents.last().unwrap().cwd, planned);
+
+        // 2. A missing folder outside `.trix/worktrees/` with worktree on
+        //    never offers to create an empty folder and never leaves one behind.
+        let outside = std::env::temp_dir().join(format!("trix-wt-outside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&outside);
+        app.modal = Some(worktree_form(&outside, "nope"));
+        enter(&mut app);
+        assert!(error(&app).unwrap().contains("worktree needs an existing git repository"));
+        enter(&mut app);
+        assert!(!outside.exists(), "no empty directory created for worktree mode");
+
+        for a in &app.agents {
+            a.shutdown();
+        }
+        let _ = std::fs::remove_dir_all(&repo);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 
     #[test]
