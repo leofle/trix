@@ -317,7 +317,7 @@ pub enum Modal {
     Restore(usize),
     Help,
     /// alt+$: what each model cost in a month (this one, or one before).
-    Spend(crate::ledger::Ym),
+    Spend(SpendModal),
     Menu(Menu),
     /// alt+, or "settings" in the bottom bar.
     Settings(Settings),
@@ -325,6 +325,51 @@ pub enum Modal {
     Review(Box<crate::review::Review>),
     /// A new worktree's repository has a `.trix.toml` you haven't trusted.
     TrustSetup(Box<TrustAsk>),
+}
+
+/// alt+$: the month on screen, with historical months loaded once on open or
+/// navigation rather than read from disk on every frame.
+pub struct SpendModal {
+    pub ym: crate::ledger::Ym,
+    /// Loaded from disk for past months; `None` for the current month, which
+    /// reads `App::month` live as the usage watcher updates it.
+    pub month: Option<crate::ledger::Month>,
+    /// The month before `ym`, loaded once for the comparison line.
+    pub before: crate::ledger::Month,
+}
+
+impl SpendModal {
+    pub fn open(ym: crate::ledger::Ym, current: crate::ledger::Ym) -> SpendModal {
+        let dir = crate::ledger::dir();
+        SpendModal::open_in(&dir, ym, current)
+    }
+
+    pub fn open_in(dir: &Path, ym: crate::ledger::Ym, current: crate::ledger::Ym) -> SpendModal {
+        SpendModal {
+            ym,
+            month: (ym != current).then(|| crate::ledger::load(dir, ym)),
+            before: crate::ledger::load(dir, ym.prev()),
+        }
+    }
+
+    pub fn step_prev(&mut self, dir: &Path, current: crate::ledger::Ym) {
+        let prev = self.ym.prev();
+        let before = std::mem::take(&mut self.before);
+        self.ym = prev;
+        self.month = (prev != current).then_some(before);
+        self.before = crate::ledger::load(dir, prev.prev());
+    }
+
+    pub fn step_next(&mut self, dir: &Path, current: crate::ledger::Ym) {
+        if self.ym >= current {
+            return;
+        }
+        let next = self.ym.next();
+        let prev = self.month.take().unwrap_or_default();
+        self.ym = next;
+        self.before = prev;
+        self.month = (next != current).then(|| crate::ledger::load(dir, next));
+    }
 }
 
 /// One agent's menu: right-click it, or the menu key for the focused one.
@@ -2626,6 +2671,16 @@ impl App {
                 // A new month starts its budget over.
                 if ym != self.month.0 {
                     self.month_level = 0;
+                    // If the Spend modal was viewing the month that just ended,
+                    // freeze its data on the modal so it keeps showing it.
+                    let prev_ym = self.month.0;
+                    let prev_month = std::mem::take(&mut self.month.1);
+                    if let Some(Modal::Spend(s)) = &mut self.modal
+                        && s.ym == prev_ym
+                        && s.month.is_none()
+                    {
+                        s.month = Some(prev_month);
+                    }
                 }
                 self.month = (ym, month);
                 let _ = self.check_budgets();
@@ -2861,7 +2916,10 @@ impl App {
             }
             Action::Detach => self.detach = true,
             Action::Help => self.modal = Some(Modal::Help),
-            Action::Spend => self.modal = Some(Modal::Spend(crate::ledger::Ym::now())),
+            Action::Spend => {
+                let now = crate::ledger::Ym::now();
+                self.modal = Some(Modal::Spend(SpendModal::open(now, now)));
+            }
             Action::Settings => self.open_settings(),
             Action::Quit => {
                 if self.agents.iter().any(|a| a.state != State::Exited) {
@@ -3429,10 +3487,10 @@ impl App {
             // Handled above.
             Modal::Menu(_) | Modal::Settings(_) | Modal::Review(_) => {}
             Modal::Help => self.modal = None,
-            &mut Modal::Spend(ym) => match k.code {
-                KeyCode::Left | KeyCode::Char('h') => self.modal = Some(Modal::Spend(ym.prev())),
+            Modal::Spend(s) => match k.code {
+                KeyCode::Left | KeyCode::Char('h') => s.step_prev(&crate::ledger::dir(), crate::ledger::Ym::now()),
                 // Not past this month: there's nothing there yet.
-                KeyCode::Right | KeyCode::Char('l') => self.modal = Some(Modal::Spend(if ym < crate::ledger::Ym::now() { ym.next() } else { ym })),
+                KeyCode::Right | KeyCode::Char('l') => s.step_next(&crate::ledger::dir(), crate::ledger::Ym::now()),
                 _ => self.modal = None,
             },
             Modal::Search(s) => {

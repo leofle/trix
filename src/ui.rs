@@ -239,31 +239,35 @@ fn top_bar(f: &mut Frame, app: &App, area: Rect, t: &Theme) {
         View::Grid => "grid",
     };
     let mut right: Vec<(u8, Vec<Span>)> = Vec::new();
-    // What every agent has spent: "$4.21 of $25 · 3.1M tok".
-    let spent = app.totals();
-    let tokens = crate::usage::total(&spent).total();
     // With a monthly budget, the month is what's held to it: "$256.50 of $300 this month".
     if let Some(b) = app.config.cost.monthly_budget {
         let c = app.month_cost().1;
+        let level = crate::cost::level(c.usd, Some(b), app.config.cost.warn_at);
         right.push((4, vec![
-            Span::styled(crate::cost::label(&c), Style::new().fg(budget_color(t, app.month_level()))),
+            Span::styled(crate::cost::label(&c), Style::new().fg(budget_color(t, level))),
             Span::styled(format!(" of {} this month", crate::cost::usd(b)), Style::new().fg(t.dim)),
             Span::styled("  ·  ", Style::new().fg(t.muted)),
         ]));
-    } else if tokens > 0 {
-        let c = app.cost_of(&spent);
-        let color = budget_color(t, app.budget_levels().0);
-        let mut spans = vec![];
-        if c.usd > 0.0 || c.unpriced == 0 {
-            spans.push(Span::styled(crate::cost::label(&c), Style::new().fg(color)));
-            if let Some(b) = app.config.cost.budget {
-                spans.push(Span::styled(format!(" of {}", crate::cost::usd(b)), Style::new().fg(t.dim)));
+    } else {
+        // What every agent has spent: "$4.21 of $25 · 3.1M tok".
+        let spent = app.totals();
+        let tokens = crate::usage::total(&spent).total();
+        if tokens > 0 {
+            let c = app.cost_of(&spent);
+            let level = crate::cost::level(c.usd, app.config.cost.budget, app.config.cost.warn_at);
+            let color = budget_color(t, level);
+            let mut spans = vec![];
+            if c.usd > 0.0 || c.unpriced == 0 {
+                spans.push(Span::styled(crate::cost::label(&c), Style::new().fg(color)));
+                if let Some(b) = app.config.cost.budget {
+                    spans.push(Span::styled(format!(" of {}", crate::cost::usd(b)), Style::new().fg(t.dim)));
+                }
+                spans.push(Span::styled(" · ", Style::new().fg(t.muted)));
             }
-            spans.push(Span::styled(" · ", Style::new().fg(t.muted)));
+            spans.push(Span::styled(format!("{} tok", crate::usage::tokens(tokens)), Style::new().fg(t.dim)));
+            spans.push(Span::styled("  ·  ", Style::new().fg(t.muted)));
+            right.push((4, spans));
         }
-        spans.push(Span::styled(format!("{} tok", crate::usage::tokens(tokens)), Style::new().fg(t.dim)));
-        spans.push(Span::styled("  ·  ", Style::new().fg(t.muted)));
-        right.push((4, spans));
     }
     if app.viewers > 0 {
         right.push((5, vec![
@@ -1884,7 +1888,7 @@ fn modal(f: &mut Frame, app: &App, area: Rect, t: &Theme, hits: &mut Vec<(Rect, 
             app.dialog_hidden.set(confirm(f, area, t, "Quit trix", &format!("{live} agent{} still running and will be stopped.{detach}", if live == 1 { " is" } else { "s are" }), *sel, hits));
         }
         Modal::Help => help(f, app, area, t),
-        &Modal::Spend(ym) => spend_panel(f, app, ym, area, t),
+        Modal::Spend(s) => spend_panel(f, app, s, area, t),
         Modal::Restore(sel) => {
             let summary = app.pending_restore.as_ref().map(|p| p.summary()).unwrap_or_default();
             restore_prompt(f, area, t, &summary, *sel, &app.dialog_hidden, hits);
@@ -2851,19 +2855,24 @@ fn help(f: &mut Frame, app: &App, area: Rect, t: &Theme) {
 
 /// alt+$: what each model cost in a month, this month's pace, and the
 /// monthly budget. This month is the record the server keeps up to date;
-/// others are read from disk.
-fn spend_panel(f: &mut Frame, app: &App, ym: crate::ledger::Ym, area: Rect, t: &Theme) {
+/// others are loaded onto `SpendModal` once when opened or stepped to.
+fn spend_panel(f: &mut Frame, app: &App, panel: &crate::app::SpendModal, area: Rect, t: &Theme) {
+    let ym = panel.ym;
     let today = crate::ledger::local(crate::prices::now());
     let current = ym == today.0;
-    let dir = crate::ledger::dir();
-    let month = if current && app.month.0 == ym { app.month.1.clone() } else { crate::ledger::load(&dir, ym) };
+    let empty = crate::ledger::Month::default();
+    let month = match &panel.month {
+        Some(m) => m,
+        None if app.month.0 == ym => &app.month.1,
+        None => &empty,
+    };
     let mut models: Vec<(String, crate::usage::Tokens, crate::cost::Cost)> = month.by_model().into_iter().map(|(m, s)| (m, crate::usage::total(&s), app.cost_of(&s))).collect();
     models.sort_by(|a, b| b.2.usd.total_cmp(&a.2.usd).then(b.1.total().cmp(&a.1.total())));
     let total = month.total();
     let cost = app.cost_of(&total);
     let budget = app.config.cost.monthly_budget.filter(|_| current);
 
-    let rows_wanted = models.len().max(1) as u16 + 9 + 2 * u16::from(current || !crate::ledger::load(&dir, ym.prev()).days.is_empty()) + u16::from(budget.is_some());
+    let rows_wanted = models.len().max(1) as u16 + 9 + 2 * u16::from(current || !panel.before.days.is_empty()) + u16::from(budget.is_some());
     let r = centered(area, 66, rows_wanted);
     f.render_widget(Clear, r);
     let block = modal_block("Spend", t);
@@ -2905,9 +2914,8 @@ fn spend_panel(f: &mut Frame, app: &App, ym: crate::ledger::Ym, area: Rect, t: &
         let day = month.days.get(&today.1).map(|s| app.cost_of(s)).unwrap_or_default();
         facts.push(format!("today {}", crate::cost::label(&day)));
     }
-    let before = crate::ledger::load(&dir, ym.prev());
-    if !before.days.is_empty() {
-        facts.push(format!("{} {}", if current { "last month" } else { "month before" }, crate::cost::label(&app.cost_of(&before.total()))));
+    if !panel.before.days.is_empty() {
+        facts.push(format!("{} {}", if current { "last month" } else { "month before" }, crate::cost::label(&app.cost_of(&panel.before.total()))));
     }
     if let Some(p) = month.pace(cost.usd, ym, today) {
         facts.push(format!("on pace for ~{}", crate::cost::usd(p)));
@@ -2923,7 +2931,7 @@ fn spend_panel(f: &mut Frame, app: &App, ym: crate::ledger::Ym, area: Rect, t: &
         let pct = format!("{}%", (cost.usd / b * 100.0).round() as u64);
         let bar = w.saturating_sub(label.width() + pct.width() + 4);
         let full = (frac * bar as f64).round() as usize;
-        let c = match app.month_level() {
+        let c = match crate::cost::level(cost.usd, Some(b), app.config.cost.warn_at) {
             0 => t.green,
             l => budget_color(t, l),
         };
@@ -3174,7 +3182,7 @@ mod tests {
             move |app: &mut App| {
                 app.config.cost.monthly_budget = budget;
                 app.month = (now, crate::ledger::Month { days: [(1, opus(30_000_000)), (2, sonnet)].into() });
-                app.modal = Some(Modal::Spend(now));
+                app.modal = Some(Modal::Spend(crate::app::SpendModal { ym: now, month: None, before: Default::default() }));
             }
         };
         let lines = dialog(open(Some(300.0)), 90, 30);
@@ -3195,6 +3203,58 @@ mod tests {
         // A short window keeps the month and the models.
         let lines = dialog(open(Some(300.0)), 60, 12);
         assert!(lines.iter().any(|l| l.contains("claude-opus-5-5")), "{lines:#?}");
+    }
+
+    #[test]
+    fn spend_panel_uses_cached_months_without_reading_disk_on_draw() {
+        let now = crate::ledger::Ym::now();
+        let prev = now.prev();
+        let prev2 = prev.prev();
+        let dir = std::env::temp_dir().join(format!("trix-spend-modal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let write_month = |ym: crate::ledger::Ym, input: u64| {
+            let path = dir.join(format!("{}.json", ym.key()));
+            let json = serde_json::json!({ "days": { "1": crate::usage::to_list(&opus(input)) } });
+            std::fs::write(path, serde_json::to_vec(&json).unwrap()).unwrap();
+        };
+        write_month(prev, 10_000_000);
+        write_month(prev2, 5_000_000);
+
+        let mut panel = crate::app::SpendModal::open_in(&dir, now, now);
+        assert!(panel.month.is_none(), "current month reads App::month live");
+        assert!(!panel.before.days.is_empty(), "previous month loaded on open");
+
+        // Step to the previous month: reuses `before` and loads `prev2`.
+        panel.step_prev(&dir, now);
+        assert_eq!(panel.ym, prev);
+        assert!(panel.month.as_ref().is_some_and(|m| !m.days.is_empty()));
+        assert!(!panel.before.days.is_empty());
+
+        // Delete the directory before drawing: draw must render both months from cache.
+        std::fs::remove_dir_all(&dir).unwrap();
+        let lines = dialog(
+            move |app| {
+                app.modal = Some(Modal::Spend(panel));
+            },
+            90,
+            30,
+        );
+        let text = lines.join("\n");
+        assert!(text.contains(&prev.label()), "{text}");
+        assert!(text.contains("claude-opus-5-5"), "{text}");
+        assert!(text.contains("month before $20"), "{text}");
+
+        // Stepping forward to the current month moves `month` into `before` without hitting disk.
+        let mut panel = crate::app::SpendModal {
+            ym: prev,
+            month: Some(crate::ledger::Month { days: [(1, opus(10_000_000))].into() }),
+            before: Default::default(),
+        };
+        panel.step_next(&dir, now);
+        assert_eq!(panel.ym, now);
+        assert!(panel.month.is_none());
+        assert!(!panel.before.days.is_empty());
     }
 
     #[test]
