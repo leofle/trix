@@ -158,7 +158,16 @@ impl Month {
         let mut out: BTreeMap<String, Spend> = BTreeMap::new();
         for d in self.days.values() {
             for (b, t) in d {
-                crate::usage::merge(out.entry(b.model.clone()).or_default(), &Spend::from([(b.clone(), *t)]));
+                let spend = match out.get_mut(&b.model) {
+                    Some(s) => s,
+                    None => out.entry(b.model.clone()).or_default(),
+                };
+                match spend.get_mut(b) {
+                    Some(cur) => cur.add(t),
+                    None => {
+                        spend.insert(b.clone(), *t);
+                    }
+                }
             }
         }
         out

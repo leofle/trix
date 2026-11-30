@@ -148,7 +148,12 @@ pub fn total(s: &Spend) -> Tokens {
 
 pub fn merge(into: &mut Spend, from: &Spend) {
     for (b, t) in from {
-        into.entry(b.clone()).or_default().add(t);
+        match into.get_mut(b) {
+            Some(cur) => cur.add(t),
+            None => {
+                into.insert(b.clone(), *t);
+            }
+        }
     }
 }
 
