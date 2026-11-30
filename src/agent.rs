@@ -583,12 +583,12 @@ fn read_holder(line: HeldLine, term: Arc<FairMutex<Term<Listener>>>, listener: L
             loop {
                 match frames.next_frame() {
                     Ok(Some((OUTPUT, bytes))) => {
-                        parser.advance(&mut *term.lock(), &bytes);
+                        parser.advance(&mut *term.lock(), bytes);
                         listener.send_event(TermEvent::Wakeup);
                     }
                     Ok(Some((EXIT, code))) => {
                         exited = true;
-                        let code = serde_json::from_slice::<Option<i32>>(&code).ok().flatten();
+                        let code = serde_json::from_slice::<Option<i32>>(code).ok().flatten();
                         let _ = listener.tx.send(AppEvent::Exit(listener.id, code));
                         listener.send_event(TermEvent::Wakeup);
                     }
