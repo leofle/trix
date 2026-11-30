@@ -156,7 +156,8 @@ const MAX_CSI: usize = 64;
 #[derive(Clone, Debug)]
 pub struct Tracker {
     st: St,
-    csi: Vec<u8>,
+    csi: [u8; MAX_CSI],
+    csi_len: u8,
     /// The CSI sequence under way is too long to mean anything to us.
     csi_junk: bool,
     modes: Modes,
@@ -164,8 +165,25 @@ pub struct Tracker {
 
 impl Default for Tracker {
     fn default() -> Tracker {
-        Tracker { st: St::Ground, csi: Vec::new(), csi_junk: false, modes: Modes::default() }
+        Tracker { st: St::Ground, csi: [0; MAX_CSI], csi_len: 0, csi_junk: false, modes: Modes::default() }
     }
+}
+
+/// Parse one CSI parameter (`4` or `4:3` -> `Some(4)`), returning `None`
+/// when empty, non-numeric, or out of `u16` range.
+fn parse_param(p: &[u8]) -> Option<u16> {
+    let p = p.split(|&b| b == b':').next().unwrap_or(&[]);
+    if p.is_empty() {
+        return None;
+    }
+    let mut val: u16 = 0;
+    for &b in p {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        val = val.checked_mul(10)?.checked_add(u16::from(b - b'0'))?;
+    }
+    Some(val)
 }
 
 impl Tracker {
@@ -207,17 +225,19 @@ impl Tracker {
             St::Csi => match b {
                 0x1b => self.st = St::Esc,
                 0x20..=0x3f => {
-                    if self.csi.len() < MAX_CSI {
-                        self.csi.push(b);
+                    let n = self.csi_len as usize;
+                    if n < MAX_CSI {
+                        self.csi[n] = b;
+                        self.csi_len = (n + 1) as u8;
                     } else {
                         self.csi_junk = true;
                     }
                 }
                 0x40..=0x7e => {
                     if !self.csi_junk {
-                        let csi = std::mem::take(&mut self.csi);
-                        self.csi_final(&csi, b);
+                        self.csi_final(b);
                     }
+                    self.csi_len = 0;
                     self.st = St::Ground;
                 }
                 // Other control bytes are carried out mid-sequence; nothing
@@ -245,7 +265,7 @@ impl Tracker {
         self.st = St::Ground;
         match b {
             b'[' => {
-                self.csi.clear();
+                self.csi_len = 0;
                 self.csi_junk = false;
                 self.st = St::Csi;
             }
@@ -260,7 +280,11 @@ impl Tracker {
         }
     }
 
-    fn csi_final(&mut self, csi: &[u8], fin: u8) {
+    fn csi_final(&mut self, fin: u8) {
+        if !matches!(fin, b'h' | b'l' | b'r' | b'q' | b'p' | b'u') {
+            return;
+        }
+        let csi = &self.csi[..self.csi_len as usize];
         let (prefix, rest) = match csi.first() {
             Some(&p @ (b'?' | b'>' | b'<' | b'=')) => (Some(p), &csi[1..]),
             _ => (None, csi),
@@ -268,47 +292,40 @@ impl Tracker {
         let split = rest.iter().position(|b| (0x20..=0x2f).contains(b)).unwrap_or(rest.len());
         let (params, inter) = rest.split_at(split);
         // Sub-parameters (`4:3`) count as their first part.
-        let nums: Vec<Option<u16>> = params
-            .split(|&b| b == b';')
-            .map(|p| {
-                let p = p.split(|&b| b == b':').next().unwrap_or(&[]);
-                std::str::from_utf8(p).ok().and_then(|s| s.parse().ok())
-            })
-            .collect();
-        let first = nums.first().copied().flatten();
+        let mut nums = params.split(|&b| b == b';').map(parse_param);
         match (prefix, inter, fin) {
             (Some(b'?'), [], b'h' | b'l') => {
-                for m in nums.iter().flatten() {
-                    self.modes.dec(*m, fin == b'h');
+                for m in nums.flatten() {
+                    self.modes.dec(m, fin == b'h');
                 }
             }
             (None, [], b'h' | b'l') => {
-                if nums.contains(&Some(4)) {
+                if nums.any(|m| m == Some(4)) {
                     self.modes.insert = fin == b'h';
                 }
             }
             (None, [], b'r') => {
-                let top = first.unwrap_or(0);
-                let bottom = nums.get(1).copied().flatten().unwrap_or(0);
+                let top = nums.next().flatten().unwrap_or(0);
+                let bottom = nums.next().flatten().unwrap_or(0);
                 self.modes.region = (top > 1 || bottom > 0).then_some((top.max(1), bottom));
             }
-            (None, [b' '], b'q') => self.modes.cursor_style = first.filter(|&c| c != 0),
+            (None, [b' '], b'q') => self.modes.cursor_style = nums.next().flatten().filter(|&c| c != 0),
             (None, [b'!'], b'p') => self.modes.soft_reset(),
             (Some(b'>'), [], b'u') => {
                 if self.modes.kitty.len() >= KITTY_STACK {
                     self.modes.kitty.remove(0);
                 }
-                self.modes.kitty.push(first.unwrap_or(0));
+                self.modes.kitty.push(nums.next().flatten().unwrap_or(0));
             }
             (Some(b'<'), [], b'u') => {
-                let n = usize::from(first.unwrap_or(1).max(1));
+                let n = usize::from(nums.next().flatten().unwrap_or(1).max(1));
                 let keep = self.modes.kitty.len().saturating_sub(n);
                 self.modes.kitty.truncate(keep);
             }
             (Some(b'='), [], b'u') => {
-                let flags = first.unwrap_or(0);
+                let flags = nums.next().flatten().unwrap_or(0);
                 let cur = self.modes.kitty.last().copied().unwrap_or(0);
-                let new = match nums.get(1).copied().flatten().unwrap_or(1) {
+                let new = match nums.next().flatten().unwrap_or(1) {
                     2 => cur | flags,
                     3 => cur & !flags,
                     _ => flags,
@@ -432,5 +449,35 @@ mod tests {
         let m = track(set);
         assert_eq!(track(&m.preamble()), m);
         assert!(Modes::default().preamble().is_empty(), "a fresh terminal needs nothing");
+    }
+
+    #[test]
+    fn csi_params_handle_subparams_overflow_and_ignored_sgr() {
+        assert_eq!(parse_param(b""), None);
+        assert_eq!(parse_param(b"0"), Some(0));
+        assert_eq!(parse_param(b"4:3"), Some(4));
+        assert_eq!(parse_param(b"65535"), Some(u16::MAX));
+        assert_eq!(parse_param(b"65536"), None);
+        assert_eq!(parse_param(b"12x"), None);
+
+        // Interleaved SGR colors and cursor moves leave tracked modes intact,
+        // and sub-parameters (4:3) still count as their leading number.
+        let m = track(b"\x1b[38;2;255;128;0m\x1b[10;20H\x1b[4:3h\x1b[0m\x1b[?1049;2004h\x1b[2J");
+        assert!(m.insert);
+        assert_eq!(m.alt, Some(1049));
+        assert!(m.bracketed_paste);
+
+        // Exact MAX_CSI length is accepted; MAX_CSI + 1 is discarded as junk.
+        let mut exact = b"\x1b[?".to_vec();
+        exact.extend(std::iter::repeat_n(b'0', MAX_CSI - 5));
+        exact.extend_from_slice(b"1049h");
+        assert_eq!(exact.len() - 3, MAX_CSI);
+        assert_eq!(track(&exact).alt, Some(1049));
+
+        let mut too_long = b"\x1b[?".to_vec();
+        too_long.extend(std::iter::repeat_n(b'0', MAX_CSI - 4));
+        too_long.extend_from_slice(b"1049h");
+        assert_eq!(too_long.len() - 3, MAX_CSI + 1);
+        assert_eq!(track(&too_long).alt, None);
     }
 }
