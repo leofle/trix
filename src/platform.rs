@@ -388,40 +388,339 @@ fn feed(cmd: &mut Command, input: Vec<u8>) {
 }
 
 /// A desktop notification with trix's icon. `urgent` ones should stay until
-/// seen.
-pub fn notify(title: &str, body: &str, urgent: bool) {
+/// seen. `clicked` runs, on a thread of its own, when you click it: on Linux
+/// with a `notify-send` that takes actions (libnotify 0.7.10 and later);
+/// elsewhere a click does what it did before. A clickable one comes back as
+/// a `Notice`, to stop waiting for its click.
+pub fn notify(title: &str, body: &str, urgent: bool, clicked: Option<Box<dyn FnOnce() + Send>>) -> Option<Notice> {
     // Tests notify too: never on the desktop of the person running them.
     if cfg!(test) {
-        return;
+        return None;
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = urgent;
+        let _ = (urgent, clicked);
         let (title, body) = (title.to_string(), body.to_string());
         // From trix.app, which may need making first, so off the main thread.
-        std::thread::spawn(move || {
+        let _ = std::thread::Builder::new().name("trix-notify".into()).spawn(move || {
             if !crate::notifier::post(&title, &body) {
                 osascript_notify(&title, &body);
             }
         });
+        None
     }
     #[cfg(not(target_os = "macos"))]
     {
-        const ICON: &[u8] = include_bytes!("../assets/trix.png");
-        // notify-send takes the icon as a file: keep one next to the sockets.
-        let icon = crate::hooks::runtime_dir().join("trix.png");
-        if std::fs::metadata(&icon).map(|m| m.len()).ok() != Some(ICON.len() as u64) {
-            let _ = std::fs::write(&icon, ICON);
+        let notice = clicked.is_some().then(Notice::default);
+        let waiting = notice.clone();
+        let (title, body) = (title.to_string(), body.to_string());
+        // Off the main loop: the first one asks notify-send what it takes,
+        // and a clickable one waits for as long as its card is up.
+        let started = std::thread::Builder::new().name("trix-notify".into()).spawn(move || send_notification(&title, &body, urgent, clicked, waiting));
+        // No thread, nothing to wait for: it would only hold a slot.
+        notice.filter(|_| started.is_ok())
+    }
+}
+
+/// `notify` on Linux, on its own thread.
+#[cfg(not(target_os = "macos"))]
+fn send_notification(title: &str, body: &str, urgent: bool, clicked: Option<Box<dyn FnOnce() + Send>>, notice: Option<Notice>) {
+    let mut cmd = Command::new("notify-send");
+    cmd.args(["-a", "trix", "-u", if urgent { "critical" } else { "normal" }]);
+    if let Some(icon) = notify_icon() {
+        cmd.arg("-i").arg(icon);
+    }
+    let actions = takes_actions();
+    if !actions && let Some(n) = &notice {
+        // Sent without a click to wait for.
+        n.lock().done = true;
+    }
+    let click = clicked.zip(notice).filter(|_| actions);
+    if click.is_some() {
+        // The notification's default action, the one a click on it runs:
+        // notify-send waits for it and prints its name.
+        cmd.arg(format!("--action={CLICK}=Open"));
+    }
+    // A body starting with "-" is still the body.
+    cmd.arg("--").args([title, body]);
+    let Some((clicked, notice)) = click else {
+        if let Ok(mut c) = quiet(&mut cmd).stdin(Stdio::null()).spawn() {
+            let _ = c.wait();
         }
-        let mut cmd = Command::new("notify-send");
-        cmd.args(["-a", "trix", "-u", if urgent { "critical" } else { "normal" }]);
-        if icon.is_file() {
-            cmd.arg("-i").arg(&icon);
+        return;
+    };
+    let mut out = {
+        let mut w = notice.lock();
+        // Withdrawn before it was even sent.
+        if w.done {
+            return;
         }
-        if let Ok(c) = quiet(cmd.args([title, body])).spawn() {
-            reap(c);
+        die_with_trix(&mut cmd);
+        let Ok(mut c) = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() else {
+            w.done = true;
+            return;
+        };
+        let Some(out) = c.stdout.take() else {
+            let _ = c.kill();
+            let _ = c.wait();
+            w.done = true;
+            return;
+        };
+        w.child = Some(c);
+        out
+    };
+    // Until it's clicked, closed, or withdrawn (which kills notify-send).
+    // Not under the lock, so `withdraw` can get in.
+    let mut said = String::new();
+    let _ = std::io::Read::read_to_string(&mut out, &mut said);
+    let (child, withdrawn) = {
+        let mut w = notice.lock();
+        let withdrawn = w.done;
+        w.done = true;
+        (w.child.take(), withdrawn)
+    };
+    // Reaped only now, under no lock but after `done`: `withdraw` never
+    // signals a pid that could be someone else's by then.
+    if let Some(mut c) = child {
+        let _ = c.wait();
+    }
+    if !withdrawn && said.trim() == CLICK {
+        clicked();
+    }
+}
+
+/// trix's icon as a file, which is what notify-send takes: written next to
+/// the sockets once, however many notifications come at the same time.
+#[cfg(not(target_os = "macos"))]
+fn notify_icon() -> Option<&'static std::path::Path> {
+    const ICON: &[u8] = include_bytes!("../assets/trix.png");
+    static ICON_FILE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    ICON_FILE
+        .get_or_init(|| {
+            let icon = crate::hooks::runtime_dir().join("trix.png");
+            if std::fs::metadata(&icon).map(|m| m.len()).ok() != Some(ICON.len() as u64) {
+                // Whole or not at all: another trix may be reading it.
+                let tmp = icon.with_extension(format!("png.{}", std::process::id()));
+                if std::fs::write(&tmp, ICON).and_then(|()| std::fs::rename(&tmp, &icon)).is_err() {
+                    let _ = std::fs::remove_file(&tmp);
+                }
+            }
+            icon.is_file().then_some(icon)
+        })
+        .as_deref()
+}
+
+/// A notify-send waiting for a click goes when trix does, even when trix
+/// dies without `shutdown_all` (a signal, a panic). Linux's parent-death
+/// signal follows the thread that started it, and that thread waits for it
+/// to end, so it comes only when trix goes.
+#[cfg(target_os = "linux")]
+fn die_with_trix(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    let parent = std::process::id() as libc::pid_t;
+    // Between fork and exec: only async-signal-safe calls.
+    unsafe {
+        cmd.pre_exec(move || {
+            // Variadic: glibc reads each argument as an unsigned long.
+            let (none, term) = (0 as libc::c_ulong, libc::SIGTERM as libc::c_ulong);
+            if libc::prctl(libc::PR_SET_PDEATHSIG, term, none, none, none) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // trix went before the signal was asked for: it never comes.
+            if libc::getppid() != parent {
+                return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn die_with_trix(_cmd: &mut Command) {}
+
+/// A clickable notification, while trix waits for its click. Clones share
+/// it.
+#[derive(Clone, Default)]
+pub struct Notice(std::sync::Arc<std::sync::Mutex<Waiting>>);
+
+#[derive(Default)]
+struct Waiting {
+    /// The `notify-send` waiting, until it's been reaped.
+    child: Option<Child>,
+    /// Clicked, closed or withdrawn: nothing to wait for any more.
+    done: bool,
+}
+
+impl Notice {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Waiting> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Stop waiting for its click: its `notify-send` is ended, and one not
+    /// sent yet never is. A card still on screen stays there, but a click on
+    /// it no longer reaches trix.
+    pub fn withdraw(&self) {
+        let mut w = self.lock();
+        w.done = true;
+        if let Some(c) = w.child.as_mut() {
+            let _ = c.kill();
         }
     }
+
+    /// Still waiting for a click.
+    pub fn waiting(&self) -> bool {
+        !self.lock().done
+    }
+}
+
+/// The name of the action a click on a notification runs, by the
+/// notification spec.
+#[cfg(not(target_os = "macos"))]
+const CLICK: &str = "default";
+
+/// Does this `notify-send` take named actions? An older one refuses the
+/// whole notification over `--action`. Asked once, off the main loop.
+#[cfg(not(target_os = "macos"))]
+fn takes_actions() -> bool {
+    static TAKES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *TAKES.get_or_init(|| {
+        Command::new("notify-send")
+            .arg("--help")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .is_ok_and(|o| names_actions(&String::from_utf8_lossy(&o.stdout)))
+    })
+}
+
+/// libnotify's help for an `--action` that takes a name, as the click's
+/// `default` needs: `-A, --action=[NAME=]Text...`.
+#[cfg(any(not(target_os = "macos"), test))]
+fn names_actions(help: &str) -> bool {
+    help.lines().any(|l| l.trim_start().starts_with("-A, --action=[NAME=]"))
+}
+
+/// Bring the terminal window that `client` (the attached trix) runs in to
+/// the front, switching to its workspace first: on Hyprland, the window of
+/// the nearest of its ancestors that has one. `own` says which of several
+/// windows of one process is this session's. Blocking: it runs `hyprctl`.
+/// False when there's no such window, or no Hyprland where `client` is.
+pub fn raise_window(client: u32, own: &OwnTitle) -> bool {
+    if cfg!(test) {
+        return false;
+    }
+    let chain = ancestors(client);
+    if chain.is_empty() {
+        return false;
+    }
+    // The client's Hyprland, not the server's: a server started over SSH
+    // has none, and one that outlived a Hyprland restart has an old one.
+    let Some(env) = hypr_env(env_of(client), std::env::vars_os().collect()) else { return false };
+    let hyprctl = |args: &[&str]| {
+        let mut c = Command::new("hyprctl");
+        c.args(args).env_remove("HYPRLAND_INSTANCE_SIGNATURE").envs(env.iter().cloned()).stdin(Stdio::null()).stderr(Stdio::null());
+        c
+    };
+    let Some(windows) = hyprctl(&["clients", "-j"]).output().ok().filter(|o| o.status.success()) else { return false };
+    let Some(address) = window_for(&String::from_utf8_lossy(&windows.stdout), &chain, own) else { return false };
+    quiet(&mut hyprctl(&["dispatch", "focuswindow", &format!("address:{address}")])).status().is_ok_and(|s| s.success())
+}
+
+/// What `hyprctl` needs to reach the Hyprland the client is in: its
+/// `HYPRLAND_INSTANCE_SIGNATURE`, and `XDG_RUNTIME_DIR` (the client's, else
+/// the server's). From the server's own only when the client's environment
+/// can't be read. `None`: no Hyprland there.
+fn hypr_env(client: Option<Vec<(OsString, OsString)>>, server: Vec<(OsString, OsString)>) -> Option<Vec<(OsString, OsString)>> {
+    const SIGNATURE: &str = "HYPRLAND_INSTANCE_SIGNATURE";
+    const RUNTIME: &str = "XDG_RUNTIME_DIR";
+    let get = |vars: &[(OsString, OsString)], key: &str| vars.iter().find(|(k, v)| k == key && !v.is_empty()).map(|(_, v)| v.clone());
+    let (signature, runtime) = match &client {
+        Some(c) => (get(c, SIGNATURE)?, get(c, RUNTIME).or_else(|| get(&server, RUNTIME))),
+        None => (get(&server, SIGNATURE)?, get(&server, RUNTIME)),
+    };
+    let mut env = vec![(SIGNATURE.into(), signature)];
+    env.extend(runtime.map(|r| (RUNTIME.into(), r)));
+    Some(env)
+}
+
+/// `pid` and its parents, nearest first, up to (not counting) init. Empty
+/// when `pid` is gone: there's nothing of it to raise.
+fn ancestors(pid: u32) -> Vec<u32> {
+    let mut out = Vec::new();
+    if parent_of(pid).is_none() {
+        return out;
+    }
+    let mut at = pid;
+    while at > 1 && out.len() < 64 && !out.contains(&at) {
+        out.push(at);
+        match parent_of(at) {
+            Some(p) => at = p,
+            None => break,
+        }
+    }
+    out
+}
+
+/// How this session titles its terminal, to tell its window from another
+/// session's in the same terminal process.
+#[derive(Clone, Debug, Default)]
+pub struct OwnTitle {
+    /// The title last set (`App::last_title`); empty if none yet.
+    pub exact: String,
+    /// The session's name; `None` for the default session.
+    pub session: Option<String>,
+}
+
+impl OwnTitle {
+    /// How well `title` says it's this session's window: 3 its exact
+    /// title, 2 its session's, 1 some trix session's, 0 none.
+    fn rank(&self, title: &str) -> u8 {
+        let any = title == "trix" || title.starts_with("trix · ");
+        if !self.exact.is_empty() && title == self.exact {
+            3
+        } else if any && self.ours(title) {
+            2
+        } else {
+            u8::from(any)
+        }
+    }
+
+    /// `trix · <name>` or `trix · <name> · …` for a named session; `trix`,
+    /// `trix · <n> working` or `trix · <n> need(s) you` for the default, as
+    /// `App::update_title` puts them. Not just a number after `trix · `: a
+    /// session may be named `2`.
+    fn ours(&self, title: &str) -> bool {
+        match &self.session {
+            Some(name) => {
+                let base = format!("trix · {name}");
+                title == base || title.starts_with(&format!("{base} · "))
+            }
+            None => {
+                title == "trix"
+                    || title.strip_prefix("trix · ").and_then(|r| r.split_once(' ')).is_some_and(|(n, what)| {
+                        !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && matches!(what, "working" | "need you" | "needs you")
+                    })
+            }
+        }
+    }
+}
+
+/// The address of trix's window in `hyprctl clients -j`'s list: one of the
+/// nearest of `chain` (nearest first) to have any. A terminal that runs all
+/// its windows in one process (`foot --server`, Ghostty, kitty
+/// `--single-instance`) has them all on one pid: then the one titled as this
+/// session titles it, else another trix session's, else the first.
+fn window_for(clients: &str, chain: &[u32], own: &OwnTitle) -> Option<String> {
+    let list: Vec<serde_json::Value> = serde_json::from_str(clients).ok()?;
+    let of = |pid: u32| list.iter().filter(move |c| c["pid"].as_u64() == Some(pid as u64) && c["address"].as_str().is_some_and(|a| !a.is_empty()));
+    let pid = chain.iter().copied().find(|&p| of(p).next().is_some())?;
+    let rank = |c: &serde_json::Value| own.rank(c["title"].as_str().unwrap_or(""));
+    // The best rank, and of those the first listed.
+    let w = of(pid).fold(None::<&serde_json::Value>, |best, c| match best {
+        Some(b) if rank(b) >= rank(c) => Some(b),
+        _ => Some(c),
+    })?;
+    w["address"].as_str().map(String::from)
 }
 
 /// A notification from Script Editor, when trix.app can't post it.
@@ -633,6 +932,88 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn the_window_is_the_nearest_ancestor_hyprland_lists() {
+        let clients = r#"[{"pid": 900, "address": "0xa", "title": "~"}, {"pid": 50, "address": "0xb", "title": "x"}, {"pid": 700, "address": "0xc", "title": "vim"}]"#;
+        let own = OwnTitle::default();
+        assert_eq!(window_for(clients, &[1234, 1200, 700, 650, 900], &own).as_deref(), Some("0xc"), "the terminal, not a window further up");
+        assert_eq!(window_for(clients, &[1234, 1200], &own), None, "over SSH or in tmux: no window of its own");
+        assert_eq!(window_for("not json", &[700], &own), None);
+    }
+
+    #[test]
+    fn of_one_terminal_process_s_windows_trix_s_is_the_one() {
+        // foot --server, Ghostty, kitty --single-instance: one pid, many windows.
+        let one = |titles: &[&str]| {
+            let list: Vec<String> = titles.iter().enumerate().map(|(i, t)| format!(r#"{{"pid": 77, "address": "0x{i}", "title": "{t}"}}"#)).collect();
+            format!("[{}]", list.join(","))
+        };
+        let own = OwnTitle { exact: String::new(), session: None };
+        assert_eq!(window_for(&one(&["~/code", "trix · 2 working", "htop"]), &[5, 77], &own).as_deref(), Some("0x1"));
+        assert_eq!(window_for(&one(&["~/code", "trix"]), &[77], &own).as_deref(), Some("0x1"));
+        assert_eq!(window_for(&one(&["~/code", "trixie notes"]), &[77], &own).as_deref(), Some("0x0"), "none is trix's: the first");
+        assert_eq!(window_for(r#"[{"pid": 77, "title": "trix"}]"#, &[77], &own), None, "no address, nothing to focus");
+    }
+
+    #[test]
+    fn two_sessions_in_one_terminal_process_each_raise_their_own() {
+        let both = r#"[{"pid": 77, "address": "0xd", "title": "trix · 1 needs you"}, {"pid": 77, "address": "0xw", "title": "trix · work · 2 working"}, {"pid": 77, "address": "0xh", "title": "trix · home"}]"#;
+        let work = |exact: &str| OwnTitle { exact: exact.into(), session: Some("work".into()) };
+        assert_eq!(window_for(both, &[77], &work("trix · work · 2 working")).as_deref(), Some("0xw"), "its exact title");
+        assert_eq!(window_for(both, &[77], &work("trix · work · 1 working")).as_deref(), Some("0xw"), "a title since: still its session's");
+        assert_eq!(window_for(both, &[77], &work("")).as_deref(), Some("0xw"));
+        let default = OwnTitle { exact: "trix · 1 needs you".into(), session: None };
+        assert_eq!(window_for(both, &[77], &default).as_deref(), Some("0xd"));
+        let default = OwnTitle { exact: String::new(), session: None };
+        assert_eq!(window_for(both, &[77], &default).as_deref(), Some("0xd"), "`trix · <count>` is the default session's, `trix · work` isn't");
+        let gone = OwnTitle { exact: String::new(), session: Some("gone".into()) };
+        assert_eq!(window_for(both, &[77], &gone).as_deref(), Some("0xd"), "none is its own: the first trix window");
+        let home = OwnTitle { exact: String::new(), session: Some("home".into()) };
+        assert_eq!(window_for(both, &[77], &home).as_deref(), Some("0xh"));
+
+        // `trix -s 2` titles itself "trix · 2": a number, but not a count.
+        let two_first = r#"[{"pid": 77, "address": "0x2", "title": "trix · 2"}, {"pid": 77, "address": "0xd", "title": "trix · 3 working"}]"#;
+        let default = OwnTitle { exact: String::new(), session: None };
+        assert_eq!(window_for(two_first, &[77], &default).as_deref(), Some("0xd"), "the default's, though -s 2 is listed first");
+        let two = OwnTitle { exact: String::new(), session: Some("2".into()) };
+        assert_eq!(window_for(two_first, &[77], &two).as_deref(), Some("0x2"));
+        let busy_two = r#"[{"pid": 77, "address": "0x2", "title": "trix · 2 · 1 needs you"}, {"pid": 77, "address": "0xd", "title": "trix · 1 need you"}]"#;
+        assert_eq!(window_for(busy_two, &[77], &default).as_deref(), Some("0xd"));
+        assert_eq!(window_for(busy_two, &[77], &two).as_deref(), Some("0x2"));
+    }
+
+    #[test]
+    fn hyprland_is_the_client_s_not_the_server_s() {
+        let vars = |v: &[(&str, &str)]| v.iter().map(|(k, v)| (OsString::from(k), OsString::from(v))).collect::<Vec<_>>();
+        let server = vars(&[("HYPRLAND_INSTANCE_SIGNATURE", "old"), ("XDG_RUNTIME_DIR", "/run/user/1000")]);
+        assert_eq!(hypr_env(Some(vars(&[("HYPRLAND_INSTANCE_SIGNATURE", "new"), ("XDG_RUNTIME_DIR", "/run/c")])), server.clone()), Some(vars(&[("HYPRLAND_INSTANCE_SIGNATURE", "new"), ("XDG_RUNTIME_DIR", "/run/c")])), "a server from before a Hyprland restart");
+        assert_eq!(hypr_env(Some(vars(&[("HYPRLAND_INSTANCE_SIGNATURE", "new")])), server.clone()), Some(vars(&[("HYPRLAND_INSTANCE_SIGNATURE", "new"), ("XDG_RUNTIME_DIR", "/run/user/1000")])));
+        assert_eq!(hypr_env(Some(vars(&[("TERM", "xterm")])), server.clone()), None, "attached over SSH: no Hyprland there");
+        assert_eq!(hypr_env(None, server.clone()), Some(server), "can't read the client's: the server's");
+        assert_eq!(hypr_env(None, vars(&[("XDG_RUNTIME_DIR", "/run/user/1000")])), None);
+    }
+
+    #[test]
+    fn only_a_notify_send_that_names_actions_gets_one() {
+        assert!(names_actions("Application Options:\n  -A, --action=[NAME=]Text...       Specifies the actions to display to the user.\n"));
+        assert!(!names_actions("Application Options:\n  -h, --hint=TYPE:NAME:VALUE\n"), "0.7.9 and older");
+        assert!(!names_actions("  --no-action-icons\n  -A, --actions=TEXT\n"), "not the named form");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ancestors_start_with_the_process_and_climb() {
+        let me = std::process::id();
+        let chain = ancestors(me);
+        assert_eq!(chain.first(), Some(&me));
+        assert_eq!(chain.get(1).copied(), parent_of(me));
+        assert!(!chain.contains(&1), "init has no window");
+        let mut gone = std::process::Command::new("true").spawn().unwrap();
+        let pid = gone.id();
+        gone.wait().unwrap();
+        assert_eq!(ancestors(pid), Vec::<u32>::new(), "a client that's gone: nothing to raise");
+    }
 
     #[test]
     fn peer_is_the_connecting_process() {

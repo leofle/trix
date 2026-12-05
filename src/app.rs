@@ -43,6 +43,8 @@ pub enum AppEvent {
     Clipboard(String),
     Hook(HookMsg),
     Git(u32, Option<String>, Option<(u32, u32, u32)>),
+    /// A desktop notification was clicked: the agent it was about, if any.
+    NotifyClicked(Option<u32>),
     /// A review's git step finished: the agent, the step, what came of it.
     Review(u32, crate::review::Op, crate::review::Outcome),
     /// An agent's context use changed (`None`: a fresh conversation, nothing yet).
@@ -603,6 +605,12 @@ pub struct App {
     /// so they outlive this server. The server turns it on; tests don't.
     pub holders: bool,
     pub term_focused: bool,
+    /// The attached `trix` process, whose terminal window a click on a
+    /// notification brings up. None while detached.
+    pub client_pid: Option<u32>,
+    /// Notifications waiting for a click, and what each is about, oldest
+    /// first. At most `MAX_NOTICES`.
+    notices: Vec<(About, crate::platform::Notice)>,
     next_id: u32,
     pub toast: Option<Toast>,
     pub hits: HitMap,
@@ -735,6 +743,8 @@ impl App {
             exe,
             holders: false,
             term_focused: true,
+            client_pid: None,
+            notices: Vec::new(),
             next_id: 1,
             toast: None,
             hits: HitMap::default(),
@@ -889,9 +899,7 @@ impl App {
         self.sidebar_icons = prefs.sidebar_icons;
         self.sidebar_compact = prefs.sidebar_compact;
         self.term_focused = true;
-        if let Some(a) = self.agents.get_mut(self.focus) {
-            a.unseen = false;
-        }
+        self.mark_seen(self.focus);
         self.last_title.clear();
         self.update_title();
         if self.pending_restore.is_some() && self.modal.is_none() {
@@ -1138,6 +1146,9 @@ impl App {
     /// Nobody is looking any more: every state change becomes a notification.
     pub fn on_detach(&mut self) {
         self.clock.detached(std::time::SystemTime::now());
+        // Gone (alt+d, or the terminal closed): a click must not raise a
+        // window by a pid that may be someone else's by now.
+        self.client_pid = None;
         self.term_focused = false;
         self.drag = None;
         self.modal = None;
@@ -1262,14 +1273,15 @@ impl App {
     fn check_budgets(&mut self) -> Option<String> {
         let (total, each) = self.budget_levels();
         let c = self.config.cost.clone();
-        let mut alerts: Vec<(String, bool)> = Vec::new();
+        // What to say, whether it's over, and what it's about.
+        let mut alerts: Vec<(String, bool, About)> = Vec::new();
         if total > self.budget_level
             && let Some(b) = c.budget
         {
             let spent = crate::cost::usd(self.cost_of(&self.totals()).usd);
             alerts.push(match total {
-                2 => (format!("over budget: {spent} spent, the budget is {}", crate::cost::usd(b)), true),
-                _ => (format!("{spent} spent, {}% of the {} budget", c.warn_at, crate::cost::usd(b)), false),
+                2 => (format!("over budget: {spent} spent, the budget is {}", crate::cost::usd(b)), true, About::Budget),
+                _ => (format!("{spent} spent, {}% of the {} budget", c.warn_at, crate::cost::usd(b)), false, About::Budget),
             });
         }
         self.budget_level = total;
@@ -1279,8 +1291,8 @@ impl App {
         {
             let spent = crate::cost::usd(self.month_cost().1.usd);
             alerts.push(match month {
-                2 => (format!("over the monthly budget: {spent} spent this month, the budget is {}", crate::cost::usd(b)), true),
-                _ => (format!("{spent} spent this month, {}% of the {} monthly budget", c.warn_at, crate::cost::usd(b)), false),
+                2 => (format!("over the monthly budget: {spent} spent this month, the budget is {}", crate::cost::usd(b)), true, About::MonthlyBudget),
+                _ => (format!("{spent} spent this month, {}% of the {} monthly budget", c.warn_at, crate::cost::usd(b)), false, About::MonthlyBudget),
             });
         }
         self.month_level = month;
@@ -1291,19 +1303,19 @@ impl App {
             {
                 let spent = crate::cost::usd(self.cost_of(&a.spend).usd);
                 alerts.push(match level {
-                    2 => (format!("{} is over its budget: {spent} of {}", a.name, crate::cost::usd(b)), true),
-                    _ => (format!("{} has spent {spent}, {}% of its {} budget", a.name, c.warn_at, crate::cost::usd(b)), false),
+                    2 => (format!("{} is over its budget: {spent} of {}", a.name, crate::cost::usd(b)), true, About::Agent(a.id)),
+                    _ => (format!("{} has spent {spent}, {}% of its {} budget", a.name, c.warn_at, crate::cost::usd(b)), false, About::Agent(a.id)),
                 });
             }
             self.agents[i].budget_level = level;
         }
         // The one that matters most goes last, so it's the toast that stays.
-        alerts.sort_by_key(|(_, over)| *over);
+        alerts.sort_by_key(|(_, over, _)| *over);
         let mut said = None;
-        for (text, over) in alerts {
+        for (text, over, about) in alerts {
             self.toast(text.clone(), if over { ToastKind::Bad } else { ToastKind::Info });
             if over {
-                self.budget_alert(&text);
+                self.budget_alert(&text, about);
             }
             said = Some(text);
         }
@@ -1312,13 +1324,15 @@ impl App {
 
     /// Over a budget: a desktop notification and the bell, as the
     /// notification settings have them.
-    fn budget_alert(&mut self, body: &str) {
+    /// `about`: whose budget. An agent's own is the pane a click opens.
+    fn budget_alert(&mut self, body: &str, about: About) {
         let title = if crate::session::is_default() { "trix: over budget".to_string() } else { format!("trix: over budget · {}", crate::session::name()) };
-        let n = &self.config.notify;
-        if n.desktop && !cfg!(test) {
-            desktop_notify(&title, body, true);
+        let (desktop, bell) = (self.config.notify.desktop, self.config.notify.bell);
+        if desktop && !cfg!(test) {
+            let notice = desktop_notify(&title, body, true, self.on_click(about.agent()));
+            self.keep_notice(about, notice);
         }
-        if n.bell && !self.term_focused {
+        if bell && !self.term_focused {
             self.out.send_all(b"\x07");
         }
     }
@@ -2434,6 +2448,8 @@ impl App {
             }
             self.specs.remove(&id);
             self.parked.remove(&id);
+            // Nothing left for a click on its notifications to show.
+            self.withdraw_notices(|x| x == About::Agent(id));
             let was_focused = i == self.focus;
             if i < self.focus {
                 // Everything after it moved up one: stay on the same agent.
@@ -2443,8 +2459,9 @@ impl App {
             }
             // The next agent slid into the focused slot: it is the one being
             // looked at now, so it is seen, and may want to know it has focus.
-            if was_focused && let Some(next) = self.agents.get_mut(self.focus) {
-                next.unseen = false;
+            if was_focused && self.focus < self.agents.len() {
+                self.mark_seen(self.focus);
+                let next = &self.agents[self.focus];
                 if next.term.lock().mode().contains(TermMode::FOCUS_IN_OUT) {
                     next.write(&b"\x1b[I"[..]);
                 }
@@ -2520,11 +2537,90 @@ impl App {
             }
         }
         self.focus = idx;
-        self.agents[idx].unseen = false;
+        self.mark_seen(idx);
         // The grid shows the selection: an agent outside it is seen alone.
         if self.view == View::Grid && self.grid_slot(idx).is_none() {
             self.view = View::Focus;
         }
+        self.dirty = true;
+    }
+
+    /// What a click on a notification about agent `id` (or about the
+    /// workspace) sends back.
+    fn on_click(&self, id: Option<u32>) -> Option<Box<dyn FnOnce() + Send>> {
+        let tx = self.tx.clone();
+        Some(Box::new(move || {
+            let _ = tx.send(AppEvent::NotifyClicked(id));
+        }))
+    }
+
+    /// Keep a notification about `about` that waits for its click. The one
+    /// before it about the same agent is withdrawn: its news is old.
+    fn keep_notice(&mut self, about: About, notice: Option<crate::platform::Notice>) {
+        let Some(notice) = notice else { return };
+        self.withdraw_notices(|a| a == about);
+        self.notices.push((about, notice));
+        while self.notices.len() > MAX_NOTICES {
+            self.notices.remove(0).1.withdraw();
+        }
+    }
+
+    /// Stop waiting for clicks on the notifications whose agent `which`
+    /// picks, and forget those already clicked or closed.
+    fn withdraw_notices(&mut self, which: impl Fn(About) -> bool) {
+        self.notices.retain(|(about, n)| {
+            if which(*about) {
+                n.withdraw();
+            }
+            n.waiting()
+        });
+    }
+
+    /// The agent at `idx` has been seen: it's no longer news, and its
+    /// notifications have nothing left to show. Every way an agent gets
+    /// seen goes through here.
+    fn mark_seen(&mut self, idx: usize) {
+        let Some(a) = self.agents.get_mut(idx) else { return };
+        a.unseen = false;
+        let id = a.id;
+        self.withdraw_notices(|x| x == About::Agent(id));
+    }
+
+    /// Stop waiting for every click: the workspace is going away.
+    pub fn withdraw_all_notices(&mut self) {
+        self.withdraw_notices(|_| true);
+    }
+
+    /// A notification was clicked: show the agent it was about, and bring
+    /// the terminal trix is attached in to the front, on its workspace.
+    /// Detached, the agent is still the one the next attach shows.
+    fn notify_clicked(&mut self, id: Option<u32>) {
+        if let Some(i) = id.and_then(|id| self.index_of(id)) {
+            self.close_view_modal();
+            self.set_focus(i);
+        }
+        if let Some(pid) = self.client_pid {
+            let own = crate::platform::OwnTitle { exact: self.last_title.clone(), session: (!crate::session::is_default()).then(|| crate::session::name().to_string()) };
+            let _ = std::thread::Builder::new().name("trix-raise".into()).spawn(move || crate::platform::raise_window(pid, &own));
+        }
+    }
+
+    /// Close a modal that only shows something, so the agent a click went to
+    /// isn't hidden behind it. One you're typing into or answering stays,
+    /// and so does a review with notes not sent yet, or a git step under way.
+    fn close_view_modal(&mut self) {
+        let close = match &self.modal {
+            Some(Modal::Help | Modal::Spend(_) | Modal::Menu(_) | Modal::Search(_) | Modal::Settings(_)) => true,
+            Some(Modal::Review(r)) => r.notes.is_empty() && r.busy.is_none() && matches!(r.mode, crate::review::Mode::Browse),
+            _ => false,
+        };
+        if !close {
+            return;
+        }
+        if matches!(self.modal, Some(Modal::Settings(_))) {
+            self.untry_theme();
+        }
+        self.modal = None;
         self.dirty = true;
     }
 
@@ -2568,12 +2664,11 @@ impl App {
             AppEvent::Resize => self.dirty = true,
             AppEvent::FocusGained => {
                 self.term_focused = true;
-                if let Some(a) = self.agents.get_mut(self.focus) {
-                    a.unseen = false;
-                }
+                self.mark_seen(self.focus);
                 self.dirty = true;
             }
             AppEvent::FocusLost => self.term_focused = false,
+            AppEvent::NotifyClicked(id) => self.notify_clicked(id),
             AppEvent::Output(id) => {
                 if let Some(i) = self.index_of(id) {
                     self.agents[i].on_output();
@@ -2779,9 +2874,8 @@ impl App {
         let title = if crate::session::is_default() { title } else { format!("{title} · {}", crate::session::name()) };
         let n = &self.config.notify;
         let wanted = if needs_you { n.needs_you } else { n.done };
-        if wanted && n.desktop {
-            desktop_notify(&title, &body, urgent);
-        }
+        let id = a.id;
+        let notice = (wanted && n.desktop).then(|| desktop_notify(&title, &body, urgent, self.on_click(Some(id)))).flatten();
         let command = n.command.clone().filter(|_| wanted);
         let bell = wanted && n.bell && !self.term_focused;
         let sound = &self.config.sound;
@@ -2815,6 +2909,7 @@ impl App {
             // Bell → compositor urgency hint on the terminal window.
             self.out.send_all(b"\x07");
         }
+        self.keep_notice(About::Agent(id), notice);
     }
 
     fn update_title(&mut self) {
@@ -4272,6 +4367,8 @@ impl App {
     /// outlive it. Holders are told to stop theirs, and waited for: they
     /// stop their program the same way, then end.
     pub fn shutdown_all(&mut self) {
+        // No notify-send left waiting on a click after `trix kill`.
+        self.withdraw_all_notices();
         let pids: Vec<u32> = self.agents.iter().filter(|a| a.hang_up() && a.holder.is_none()).map(|a| a.pid).collect();
         let held: Vec<(u32, u32)> = self.agents.iter().filter_map(|a| a.holder.map(|h| (h, a.pid))).collect();
         crate::platform::stop(&pids, crate::agent::STOP_GRACE);
@@ -4790,11 +4887,35 @@ fn play_sound(tone: &crate::config::Tone) {
     }
 }
 
-fn desktop_notify(title: &str, body: &str, urgent: bool) {
-    if std::env::var_os("TRIX_NO_NOTIFY").is_some() {
-        return;
+/// What a notification waiting for a click is about: an agent, or the
+/// workspace's or the month's budget. Each has at most one waiting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum About {
+    Agent(u32),
+    Budget,
+    MonthlyBudget,
+}
+
+impl About {
+    /// The agent a click on it opens.
+    fn agent(self) -> Option<u32> {
+        match self {
+            About::Agent(id) => Some(id),
+            _ => None,
+        }
     }
-    crate::platform::notify(title, body, urgent);
+}
+
+/// The most notifications kept waiting for a click: each holds a
+/// `notify-send` and a thread until it's clicked, closed or withdrawn, and a
+/// notification server may keep urgent ones up for good.
+const MAX_NOTICES: usize = 16;
+
+fn desktop_notify(title: &str, body: &str, urgent: bool, clicked: Option<Box<dyn FnOnce() + Send>>) -> Option<crate::platform::Notice> {
+    if std::env::var_os("TRIX_NO_NOTIFY").is_some() {
+        return None;
+    }
+    crate::platform::notify(title, body, urgent, clicked)
 }
 
 /// trix's own copies (selection, paths): the user asked for them.
@@ -6363,6 +6484,129 @@ mod tests {
         app.config.session.idle_after = None;
         app.clock.active_at = t0;
         assert!(!app.listing_at(t0 + h(100)).contains("nobody and nothing"), "off");
+    }
+
+    #[test]
+    fn a_clicked_notification_shows_its_agent() {
+        let mut app = test_app();
+        let a = app.spawn_quiet(sleeper("a", Path::new("/tmp"))).unwrap();
+        let b = app.spawn_quiet(sleeper("b", Path::new("/tmp"))).unwrap();
+        app.set_focus(app.index_of(a).unwrap());
+        app.agents[1].unseen = true;
+        // Detached: nothing to raise, but the next attach shows it.
+        app.client_pid = None;
+        app.handle(AppEvent::NotifyClicked(Some(b)));
+        assert_eq!(app.focus, app.index_of(b).unwrap());
+        assert!(!app.agents[1].unseen, "seen now");
+        app.handle(AppEvent::NotifyClicked(None));
+        app.handle(AppEvent::NotifyClicked(Some(999)));
+        assert_eq!(app.focus, app.index_of(b).unwrap(), "a closed agent's, or the workspace's: focus stays");
+
+        // What only shows something closes, so the agent isn't behind it.
+        app.modal = Some(Modal::Help);
+        app.handle(AppEvent::NotifyClicked(Some(a)));
+        assert!(app.modal.is_none() && app.focus == app.index_of(a).unwrap());
+        // What you're typing into or answering stays.
+        app.modal = Some(Modal::Rename(a, TextInput::default()));
+        app.handle(AppEvent::NotifyClicked(Some(b)));
+        assert!(matches!(app.modal, Some(Modal::Rename(..))));
+        app.modal = Some(Modal::ConfirmQuit(0));
+        app.handle(AppEvent::NotifyClicked(Some(a)));
+        assert!(matches!(app.modal, Some(Modal::ConfirmQuit(_))));
+        for x in &app.agents {
+            x.shutdown();
+        }
+    }
+
+    #[test]
+    fn detaching_forgets_the_terminal_a_click_would_raise() {
+        let mut app = test_app();
+        app.client_pid = Some(4242);
+        // alt+d: `Out::bye` takes the client before `Detached` arrives, so
+        // only on_detach is there to forget it.
+        app.on_detach();
+        assert_eq!(app.client_pid, None);
+    }
+
+    #[test]
+    fn a_notification_stops_waiting_once_its_news_is_old() {
+        use crate::platform::Notice;
+        let mut app = test_app();
+        let a = app.spawn_quiet(sleeper("a", Path::new("/tmp"))).unwrap();
+        let b = app.spawn_quiet(sleeper("b", Path::new("/tmp"))).unwrap();
+        app.set_focus(app.index_of(a).unwrap());
+        let first = Notice::default();
+        app.keep_notice(About::Agent(b), Some(first.clone()));
+        let budget = Notice::default();
+        app.keep_notice(About::Budget, Some(budget.clone()));
+        let second = Notice::default();
+        app.keep_notice(About::Agent(b), Some(second.clone()));
+        assert!(!first.waiting(), "a newer one about b replaces it");
+        assert!(second.waiting() && budget.waiting());
+        assert_eq!(app.notices.len(), 2);
+
+        app.set_focus(app.index_of(b).unwrap());
+        assert!(!second.waiting(), "b is seen: nothing to click for");
+        assert!(budget.waiting());
+
+        let many: Vec<Notice> = (0..MAX_NOTICES as u32 + 3).map(|i| {
+            let n = Notice::default();
+            app.keep_notice(About::Agent(1000 + i), Some(n.clone()));
+            n
+        }).collect();
+        assert_eq!(app.notices.len(), MAX_NOTICES, "capped");
+        assert!(!budget.waiting() && !many[0].waiting(), "the oldest go first");
+        assert!(many.last().unwrap().waiting());
+
+        app.shutdown_all();
+        assert!(app.notices.is_empty() && many.iter().all(|n| !n.waiting()), "`trix kill` leaves none waiting");
+    }
+
+    #[test]
+    fn every_way_an_agent_is_seen_or_closed_withdraws_its_notifications() {
+        use crate::platform::Notice;
+        let mut app = test_app();
+        let a = app.spawn_quiet(sleeper("a", Path::new("/tmp"))).unwrap();
+        let b = app.spawn_quiet(sleeper("b", Path::new("/tmp"))).unwrap();
+        let c = app.spawn_quiet(sleeper("c", Path::new("/tmp"))).unwrap();
+        let keep = |app: &mut App, about| {
+            let n = Notice::default();
+            app.keep_notice(about, Some(n.clone()));
+            n
+        };
+
+        // Back to trix's terminal, on the agent it was showing.
+        app.set_focus(app.index_of(a).unwrap());
+        app.handle(AppEvent::FocusLost);
+        let on_a = keep(&mut app, About::Agent(a));
+        app.handle(AppEvent::FocusGained);
+        assert!(!on_a.waiting(), "focus gained: a is seen");
+
+        // Closing an agent: its own go, and so do those of the agent that
+        // slides into its place.
+        let on_b = keep(&mut app, About::Agent(b));
+        let on_c = keep(&mut app, About::Agent(c));
+        app.set_focus(app.index_of(c).unwrap());
+        let on_c = { assert!(!on_c.waiting()); keep(&mut app, About::Agent(c)) };
+        app.set_focus(app.index_of(a).unwrap());
+        let ic = app.index_of(c).unwrap();
+        app.agents[ic].unseen = true;
+        let on_c_again = keep(&mut app, About::Agent(c));
+        assert!(!on_c.waiting() && on_c_again.waiting());
+        app.close(b);
+        assert!(!on_b.waiting(), "closed: nothing to show");
+        assert!(on_c_again.waiting(), "c isn't looked at yet");
+        app.close(a);
+        assert_eq!(app.agents[app.focus].id, c);
+        assert!(!on_c_again.waiting(), "c slid into focus: seen");
+
+        // The workspace's budget and the month's are kept apart.
+        let budget = keep(&mut app, About::Budget);
+        let month = keep(&mut app, About::MonthlyBudget);
+        assert!(budget.waiting() && month.waiting());
+        for x in &app.agents {
+            x.shutdown();
+        }
     }
 
     #[test]

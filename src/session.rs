@@ -68,7 +68,8 @@ pub enum ClientMsg {
 
 /// Session-level events, delivered to the server's main loop.
 pub enum SessionEvent {
-    Attach { id: u64, stream: UnixStream, cols: u16, rows: u16, cwd: PathBuf, spawn: Vec<String> },
+    /// `pid`: the attaching `trix`, from the kernel (`platform::peer_pid`).
+    Attach { id: u64, stream: UnixStream, cols: u16, rows: u16, cwd: PathBuf, spawn: Vec<String>, pid: Option<u32> },
     Resize(u64, u16, u16),
     View { id: u64, stream: UnixStream, cols: u16, rows: u16 },
     ViewResize(u64, u16, u16),
@@ -769,7 +770,8 @@ fn serve_client(id: u64, mut s: UnixStream, tx: Sender<AppEvent>) {
                 return;
             }
             let Ok(w) = s.try_clone() else { return };
-            if !send(SessionEvent::Attach { id, stream: w, cols, rows, cwd, spawn }) {
+            let pid = crate::platform::peer_pid(&s);
+            if !send(SessionEvent::Attach { id, stream: w, cols, rows, cwd, spawn, pid }) {
                 return;
             }
             let mut r = BufReader::new(s);

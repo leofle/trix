@@ -1020,8 +1020,9 @@ fn dispatch(ev: AppEvent, app: &mut App, terminal: &mut Terminal<RemoteBackend>,
 
 fn on_session(ev: SessionEvent, app: &mut App, terminal: &mut Terminal<RemoteBackend>, out: &Out, killed: &mut Vec<UnixStream>) {
     match ev {
-        SessionEvent::Attach { id, stream, cols, rows, cwd, spawn } => {
+        SessionEvent::Attach { id, stream, cols, rows, cwd, spawn, pid } => {
             let kicked = out.attach(id, stream, (cols, rows));
+            app.client_pid = pid;
             // The new terminal is blank: forget the last frame, repaint all.
             let _ = terminal.clear();
             if app.agents.is_empty() {
