@@ -388,15 +388,17 @@ fn feed(cmd: &mut Command, input: Vec<u8>) {
 }
 
 /// A desktop notification with trix's icon. `urgent` ones should stay until
-/// seen.
-pub fn notify(title: &str, body: &str, urgent: bool) {
+/// seen. `clicked` runs, on a thread of its own, when you click it: on Linux
+/// with a `notify-send` that takes actions (libnotify 0.7.10 and later);
+/// elsewhere a click does what it did before.
+pub fn notify(title: &str, body: &str, urgent: bool, clicked: Option<Box<dyn FnOnce() + Send>>) {
     // Tests notify too: never on the desktop of the person running them.
     if cfg!(test) {
         return;
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = urgent;
+        let _ = (urgent, clicked);
         let (title, body) = (title.to_string(), body.to_string());
         // From trix.app, which may need making first, so off the main thread.
         std::thread::spawn(move || {
@@ -418,10 +420,84 @@ pub fn notify(title: &str, body: &str, urgent: bool) {
         if icon.is_file() {
             cmd.arg("-i").arg(&icon);
         }
-        if let Ok(c) = quiet(cmd.args([title, body])).spawn() {
-            reap(c);
+        let clicked = clicked.filter(|_| takes_actions());
+        if clicked.is_some() {
+            // The notification's default action, the one a click on it
+            // runs: notify-send waits for it and prints its name.
+            cmd.arg(format!("--action={CLICK}=Open"));
+        }
+        cmd.args([title, body]);
+        let Some(clicked) = clicked else {
+            if let Ok(c) = quiet(&mut cmd).spawn() {
+                reap(c);
+            }
+            return;
+        };
+        let Ok(c) = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() else { return };
+        // It waits until the notification is clicked or goes away.
+        std::thread::spawn(move || {
+            if c.wait_with_output().is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == CLICK) {
+                clicked();
+            }
+        });
+    }
+}
+
+/// The name of the action a click on a notification runs, by the
+/// notification spec.
+#[cfg(not(target_os = "macos"))]
+const CLICK: &str = "default";
+
+/// Does this `notify-send` take `--action`? An older one refuses the whole
+/// notification over it.
+#[cfg(not(target_os = "macos"))]
+fn takes_actions() -> bool {
+    static TAKES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *TAKES.get_or_init(|| {
+        Command::new("notify-send")
+            .arg("--help")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("--action"))
+    })
+}
+
+/// Bring the terminal window that `client` (the attached trix) runs in to
+/// the front, switching to its workspace first: on Hyprland, the window of
+/// the nearest of its ancestors that is one. Blocking: it runs `hyprctl`.
+/// False when there's no such window, or no Hyprland.
+pub fn raise_window(client: u32) -> bool {
+    if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_none() {
+        return false;
+    }
+    let Some(windows) = Command::new("hyprctl").args(["clients", "-j"]).stdin(Stdio::null()).stderr(Stdio::null()).output().ok().filter(|o| o.status.success()) else {
+        return false;
+    };
+    let Some(pid) = window_pid(&String::from_utf8_lossy(&windows.stdout), ancestors(client)) else { return false };
+    quiet(Command::new("hyprctl").args(["dispatch", "focuswindow", &format!("pid:{pid}")])).stdin(Stdio::null()).status().is_ok_and(|s| s.success())
+}
+
+/// `pid` and its parents, nearest first, up to (not counting) init.
+fn ancestors(pid: u32) -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut at = pid;
+    while at > 1 && out.len() < 64 && !out.contains(&at) {
+        out.push(at);
+        match parent_of(at) {
+            Some(p) => at = p,
+            None => break,
         }
     }
+    out
+}
+
+/// Of `chain` (nearest first), the first pid that has a window in
+/// `hyprctl clients -j`'s list.
+fn window_pid(clients: &str, chain: Vec<u32>) -> Option<u32> {
+    let list: Vec<serde_json::Value> = serde_json::from_str(clients).ok()?;
+    let has: Vec<u64> = list.iter().filter_map(|c| c["pid"].as_u64()).collect();
+    chain.into_iter().find(|p| has.contains(&(*p as u64)))
 }
 
 /// A notification from Script Editor, when trix.app can't post it.
@@ -633,6 +709,24 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn the_window_is_the_nearest_ancestor_hyprland_lists() {
+        let clients = r#"[{"pid": 900, "class": "Alacritty"}, {"pid": 50, "class": "firefox"}, {"pid": 700, "class": "kitty"}]"#;
+        assert_eq!(window_pid(clients, vec![1234, 1200, 700, 650, 900]), Some(700), "the terminal, not a window further up");
+        assert_eq!(window_pid(clients, vec![1234, 1200]), None, "over SSH or in tmux: no window of its own");
+        assert_eq!(window_pid("not json", vec![700]), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ancestors_start_with_the_process_and_climb() {
+        let me = std::process::id();
+        let chain = ancestors(me);
+        assert_eq!(chain.first(), Some(&me));
+        assert_eq!(chain.get(1).copied(), parent_of(me));
+        assert!(!chain.contains(&1), "init has no window");
+    }
 
     #[test]
     fn peer_is_the_connecting_process() {

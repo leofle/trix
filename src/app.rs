@@ -43,6 +43,8 @@ pub enum AppEvent {
     Clipboard(String),
     Hook(HookMsg),
     Git(u32, Option<String>, Option<(u32, u32, u32)>),
+    /// A desktop notification was clicked: the agent it was about, if any.
+    NotifyClicked(Option<u32>),
     /// A review's git step finished: the agent, the step, what came of it.
     Review(u32, crate::review::Op, crate::review::Outcome),
     /// An agent's context use changed (`None`: a fresh conversation, nothing yet).
@@ -603,6 +605,9 @@ pub struct App {
     /// so they outlive this server. The server turns it on; tests don't.
     pub holders: bool,
     pub term_focused: bool,
+    /// The attached `trix` process, whose terminal window a click on a
+    /// notification brings up. None while detached.
+    pub client_pid: Option<u32>,
     next_id: u32,
     pub toast: Option<Toast>,
     pub hits: HitMap,
@@ -735,6 +740,7 @@ impl App {
             exe,
             holders: false,
             term_focused: true,
+            client_pid: None,
             next_id: 1,
             toast: None,
             hits: HitMap::default(),
@@ -1316,7 +1322,7 @@ impl App {
         let title = if crate::session::is_default() { "trix: over budget".to_string() } else { format!("trix: over budget · {}", crate::session::name()) };
         let n = &self.config.notify;
         if n.desktop && !cfg!(test) {
-            desktop_notify(&title, body, true);
+            desktop_notify(&title, body, true, self.on_click(None));
         }
         if n.bell && !self.term_focused {
             self.out.send_all(b"\x07");
@@ -2528,6 +2534,27 @@ impl App {
         self.dirty = true;
     }
 
+    /// What a click on a notification about agent `id` (or about the
+    /// workspace) sends back.
+    fn on_click(&self, id: Option<u32>) -> Option<Box<dyn FnOnce() + Send>> {
+        let tx = self.tx.clone();
+        Some(Box::new(move || {
+            let _ = tx.send(AppEvent::NotifyClicked(id));
+        }))
+    }
+
+    /// A notification was clicked: show the agent it was about, and bring
+    /// the terminal trix is attached in to the front, on its workspace.
+    /// Detached, the agent is still the one the next attach shows.
+    fn notify_clicked(&mut self, id: Option<u32>) {
+        if let Some(i) = id.and_then(|id| self.index_of(id)) {
+            self.set_focus(i);
+        }
+        if let Some(pid) = self.client_pid {
+            let _ = std::thread::Builder::new().name("trix-raise".into()).spawn(move || crate::platform::raise_window(pid));
+        }
+    }
+
     /// Jump to the agent that most needs the human: blocked first, then
     /// unseen finished work, oldest first.
     pub fn next_attention(&mut self) {
@@ -2574,6 +2601,7 @@ impl App {
                 self.dirty = true;
             }
             AppEvent::FocusLost => self.term_focused = false,
+            AppEvent::NotifyClicked(id) => self.notify_clicked(id),
             AppEvent::Output(id) => {
                 if let Some(i) = self.index_of(id) {
                     self.agents[i].on_output();
@@ -2780,7 +2808,7 @@ impl App {
         let n = &self.config.notify;
         let wanted = if needs_you { n.needs_you } else { n.done };
         if wanted && n.desktop {
-            desktop_notify(&title, &body, urgent);
+            desktop_notify(&title, &body, urgent, self.on_click(Some(a.id)));
         }
         let command = n.command.clone().filter(|_| wanted);
         let bell = wanted && n.bell && !self.term_focused;
@@ -4790,11 +4818,11 @@ fn play_sound(tone: &crate::config::Tone) {
     }
 }
 
-fn desktop_notify(title: &str, body: &str, urgent: bool) {
+fn desktop_notify(title: &str, body: &str, urgent: bool, clicked: Option<Box<dyn FnOnce() + Send>>) {
     if std::env::var_os("TRIX_NO_NOTIFY").is_some() {
         return;
     }
-    crate::platform::notify(title, body, urgent);
+    crate::platform::notify(title, body, urgent, clicked);
 }
 
 /// trix's own copies (selection, paths): the user asked for them.
@@ -6363,6 +6391,26 @@ mod tests {
         app.config.session.idle_after = None;
         app.clock.active_at = t0;
         assert!(!app.listing_at(t0 + h(100)).contains("nobody and nothing"), "off");
+    }
+
+    #[test]
+    fn a_clicked_notification_shows_its_agent() {
+        let mut app = test_app();
+        let a = app.spawn_quiet(sleeper("a", Path::new("/tmp"))).unwrap();
+        let b = app.spawn_quiet(sleeper("b", Path::new("/tmp"))).unwrap();
+        app.set_focus(app.index_of(a).unwrap());
+        app.agents[1].unseen = true;
+        // Detached: nothing to raise, but the next attach shows it.
+        app.client_pid = None;
+        app.handle(AppEvent::NotifyClicked(Some(b)));
+        assert_eq!(app.focus, app.index_of(b).unwrap());
+        assert!(!app.agents[1].unseen, "seen now");
+        app.handle(AppEvent::NotifyClicked(None));
+        app.handle(AppEvent::NotifyClicked(Some(999)));
+        assert_eq!(app.focus, app.index_of(b).unwrap(), "a closed agent's, or the workspace's: focus stays");
+        for x in &app.agents {
+            x.shutdown();
+        }
     }
 
     #[test]
