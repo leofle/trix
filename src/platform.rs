@@ -521,7 +521,9 @@ fn die_with_trix(cmd: &mut Command) {
     // Between fork and exec: only async-signal-safe calls.
     unsafe {
         cmd.pre_exec(move || {
-            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+            // Variadic: glibc reads each argument as an unsigned long.
+            let (none, term) = (0 as libc::c_ulong, libc::SIGTERM as libc::c_ulong);
+            if libc::prctl(libc::PR_SET_PDEATHSIG, term, none, none, none) != 0 {
                 return Err(std::io::Error::last_os_error());
             }
             // trix went before the signal was asked for: it never comes.
@@ -683,15 +685,22 @@ impl OwnTitle {
         }
     }
 
-    /// `trix · <name>` or `trix · <name> · …` for a named session; `trix`
-    /// or `trix · <count> …` (`2 working`, `1 needs you`) for the default.
+    /// `trix · <name>` or `trix · <name> · …` for a named session; `trix`,
+    /// `trix · <n> working` or `trix · <n> need(s) you` for the default, as
+    /// `App::update_title` puts them. Not just a number after `trix · `: a
+    /// session may be named `2`.
     fn ours(&self, title: &str) -> bool {
         match &self.session {
             Some(name) => {
                 let base = format!("trix · {name}");
                 title == base || title.starts_with(&format!("{base} · "))
             }
-            None => title == "trix" || title.strip_prefix("trix · ").is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit())),
+            None => {
+                title == "trix"
+                    || title.strip_prefix("trix · ").and_then(|r| r.split_once(' ')).is_some_and(|(n, what)| {
+                        !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && matches!(what, "working" | "need you" | "needs you")
+                    })
+            }
         }
     }
 }
@@ -962,6 +971,16 @@ mod tests {
         assert_eq!(window_for(both, &[77], &gone).as_deref(), Some("0xd"), "none is its own: the first trix window");
         let home = OwnTitle { exact: String::new(), session: Some("home".into()) };
         assert_eq!(window_for(both, &[77], &home).as_deref(), Some("0xh"));
+
+        // `trix -s 2` titles itself "trix · 2": a number, but not a count.
+        let two_first = r#"[{"pid": 77, "address": "0x2", "title": "trix · 2"}, {"pid": 77, "address": "0xd", "title": "trix · 3 working"}]"#;
+        let default = OwnTitle { exact: String::new(), session: None };
+        assert_eq!(window_for(two_first, &[77], &default).as_deref(), Some("0xd"), "the default's, though -s 2 is listed first");
+        let two = OwnTitle { exact: String::new(), session: Some("2".into()) };
+        assert_eq!(window_for(two_first, &[77], &two).as_deref(), Some("0x2"));
+        let busy_two = r#"[{"pid": 77, "address": "0x2", "title": "trix · 2 · 1 needs you"}, {"pid": 77, "address": "0xd", "title": "trix · 1 need you"}]"#;
+        assert_eq!(window_for(busy_two, &[77], &default).as_deref(), Some("0xd"));
+        assert_eq!(window_for(busy_two, &[77], &two).as_deref(), Some("0x2"));
     }
 
     #[test]
