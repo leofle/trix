@@ -1060,7 +1060,6 @@ fn on_session(ev: SessionEvent, app: &mut App, terminal: &mut Terminal<RemoteBac
         }
         SessionEvent::Detached(id) => {
             if out.lost(id) {
-                app.client_pid = None;
                 app.on_detach();
             }
             // Compare with what was last shown, not with just now: a viewer
