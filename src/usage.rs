@@ -639,9 +639,9 @@ pub fn spawn_watcher(targets: Targets, tx: Sender<AppEvent>) {
                         let (window, exact) = claude_window(model, *used, overridden, &learned);
                         if !exact && window > learned.get(model).copied().unwrap_or(STANDARD) {
                             learned.insert(model.clone(), window);
-                            let mut prefs = crate::state::load_prefs();
-                            prefs.context_windows.insert(model.clone(), window);
-                            let _ = crate::state::store_prefs(&prefs);
+                            let _ = crate::state::update_prefs(|prefs| {
+                                prefs.context_windows.insert(model.clone(), window);
+                            });
                         }
                         Context { used: *used, window, exact }
                     }),

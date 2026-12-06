@@ -1030,21 +1030,43 @@ pub enum Mode {
 }
 
 /// Where the input thread sends events: the connection `run_client` is on, or nowhere.
-fn input_target() -> &'static Mutex<Option<UnixStream>> {
-    static TARGET: OnceLock<Mutex<Option<UnixStream>>> = OnceLock::new();
+/// Holds a generation counter alongside an `Arc<UnixStream>` so the mutex is
+/// never held across a potentially blocking write and `DetachInput::drop`
+/// cannot stall before raw mode is reset.
+fn input_target() -> &'static Mutex<(u64, Option<Arc<UnixStream>>)> {
+    static TARGET: OnceLock<Mutex<(u64, Option<Arc<UnixStream>>)>> = OnceLock::new();
     TARGET.get_or_init(|| {
         let _ = std::thread::Builder::new().name("trix-input".into()).spawn(|| {
             while let Ok(ev) = crossterm::event::read() {
-                let mut target = input_target().lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(w) = target.as_mut()
-                    && send_msg(w, &ClientMsg::Event(ev)).is_err()
-                {
-                    *target = None;
-                }
+                send_input_event(input_target(), ev);
             }
         });
-        Mutex::new(None)
+        Mutex::new((0, None))
     })
+}
+
+fn send_input_event(slot: &Mutex<(u64, Option<Arc<UnixStream>>)>, ev: Event) {
+    let got = {
+        let target = slot.lock().unwrap_or_else(|e| e.into_inner());
+        target.1.as_ref().map(|w| (target.0, Arc::clone(w)))
+    };
+    if let Some((epoch, w)) = got
+        && send_msg(&mut &*w, &ClientMsg::Event(ev)).is_err()
+    {
+        let mut target = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if target.0 == epoch {
+            target.1 = None;
+        }
+    }
+}
+
+fn set_input_target(slot: &Mutex<(u64, Option<Arc<UnixStream>>)>, stream: Option<UnixStream>) {
+    if let Some(ref w) = stream {
+        let _ = w.set_write_timeout(Some(Duration::from_secs(2)));
+    }
+    let mut target = slot.lock().unwrap_or_else(|e| e.into_inner());
+    target.0 = target.0.wrapping_add(1);
+    target.1 = stream.map(Arc::new);
 }
 
 /// Stops input going to a connection `run_client` has left, whichever way it returns.
@@ -1052,7 +1074,7 @@ struct DetachInput;
 
 impl Drop for DetachInput {
     fn drop(&mut self) {
-        *input_target().lock().unwrap_or_else(|e| e.into_inner()) = None;
+        set_input_target(input_target(), None);
     }
 }
 
@@ -1069,7 +1091,7 @@ pub fn run_client(mut s: UnixStream, cols: u16, rows: u16, mode: Mode) -> io::Re
     send_msg(&mut s, &hello)?;
     // One input thread for the process, sending to whichever connection is current: a terminal
     // that attaches again keeps it, so no second one reads a key first and loses it
-    *input_target().lock().unwrap_or_else(|e| e.into_inner()) = Some(s.try_clone()?);
+    set_input_target(input_target(), Some(s.try_clone()?));
     let _detach_input = DetachInput;
     let mut r = BufReader::with_capacity(1 << 16, s);
     let mut out = io::stdout().lock();
@@ -1356,5 +1378,37 @@ mod tests {
         }
         let (_, p) = read_frame(&mut r).unwrap();
         assert!(matches!(serde_json::from_slice::<ClientMsg>(&p).unwrap(), ClientMsg::Event(Event::Paste(s)) if s == "hi"));
+    }
+
+    #[test]
+    fn detach_input_does_not_block_on_stalled_send() {
+        let (a, _b) = UnixStream::pair().unwrap();
+        // Fill the socket buffer so the next write blocks until its timeout.
+        a.set_nonblocking(true).unwrap();
+        let chunk = vec![b'x'; 65536];
+        loop {
+            match (&a).write(&chunk) {
+                Ok(0) => break,
+                Ok(_) => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("unexpected write err: {e}"),
+            }
+        }
+        a.set_nonblocking(false).unwrap();
+        a.set_write_timeout(Some(Duration::from_millis(200))).unwrap();
+
+        let slot = Arc::new(Mutex::new((1u64, Some(Arc::new(a)))));
+        let slot_bg = Arc::clone(&slot);
+        let big = "a".repeat(262_144);
+        let sender = std::thread::spawn(move || {
+            send_input_event(&slot_bg, Event::Paste(big));
+        });
+        // Give the sender thread a beat to enter the blocking write.
+        std::thread::sleep(Duration::from_millis(30));
+        let t0 = Instant::now();
+        set_input_target(&slot, None);
+        assert!(t0.elapsed() < Duration::from_millis(100), "detaching input must not wait on a stalled send");
+        sender.join().unwrap();
+        assert!(slot.lock().unwrap().1.is_none());
     }
 }

@@ -532,6 +532,10 @@ struct HeldLine {
     writer: Sender<crate::holder::Req>,
     /// A `KILL` went out: the holder going away is expected.
     killed: Arc<AtomicBool>,
+    /// The program had already exited when we attached (`hello.exited`):
+    /// closing the stream must not send a spurious `Exit(id, None)` that
+    /// clobbers the recorded exit code.
+    exited: bool,
 }
 
 /// Read what a holder sends, into the emulator: output, and the program's
@@ -542,11 +546,10 @@ struct HeldLine {
 /// took over, `BYE`): the agent has, for this server, too.
 fn read_holder(line: HeldLine, term: Arc<FairMutex<Term<Listener>>>, listener: Listener, mut parser: ansi::Processor) {
     use crate::holder::{BYE, EXIT, Frames, OUTPUT};
-    let HeldLine { mut stream, path, writer, killed } = line;
+    let HeldLine { mut stream, path, writer, killed, mut exited } = line;
     let _ = std::thread::Builder::new().name("trix-held-read".into()).spawn(move || {
         let mut frames = Frames::default();
         let mut buf = vec![0u8; 64 << 10];
-        let mut exited = false;
         let mut bye = false;
         loop {
             // A synchronized update that never ends is drawn anyway once
@@ -960,7 +963,7 @@ impl Agent {
             Err(_) => mpsc::channel().0,
         };
         let io = Io::Held(writer.clone());
-        read_holder(HeldLine { stream, path, writer, killed }, term.clone(), listener, parser);
+        read_holder(HeldLine { stream, path, writer, killed, exited: hello.exited }, term.clone(), listener, parser);
         let mut a = Agent::assemble(Parts { id, name, kind, cwd, command_line, term, io, pty: None, pid: hello.pid, holder: Some(hello.holder), size });
         if hello.exited {
             a.exit_code = hello.code;
@@ -5552,5 +5555,36 @@ mod tests {
         assert_eq!((a.state, a.activity.as_str()), (State::Working, "working"));
         assert!(!a.hooked);
         a.shutdown();
+    }
+
+    #[test]
+    fn reattached_exited_holder_does_not_clobber_exit_code() {
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let att = crate::holder::Attached {
+            hello: crate::holder::Hello {
+                version: crate::holder::PROTOCOL,
+                pid: 4242,
+                holder: 4243,
+                cols: 80,
+                rows: 24,
+                meta: String::new(),
+                session: "default".into(),
+                id: 1,
+                dropped: 0,
+                exited: true,
+                code: Some(7),
+                quiet_ms: 1000,
+            },
+            replay: Vec::new(),
+            stream: ours,
+            path: std::env::temp_dir().join("trix-nonexistent-holder.sock"),
+        };
+        let a = Agent::reattach(1, Kind::Shell, "exited".into(), &Meta::default(), att, tx);
+        assert_eq!((a.state, a.exit_code, a.activity.as_str()), (State::Exited, Some(7), "exited with code 7"));
+        // Drop the peer so read_holder hits EOF; it must NOT send Exit(1, None).
+        drop(theirs);
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(rx.try_iter().all(|e| !matches!(e, AppEvent::Exit(..))), "must not emit Exit(id, None) for an already-exited holder");
     }
 }

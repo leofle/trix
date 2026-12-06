@@ -466,15 +466,22 @@ fn elsewhere(me: &str, pid: u32) -> Elsewhere {
     if cfg!(test) {
         return Elsewhere::default();
     }
-    let asks: Vec<_> = session::candidates()
-        .into_iter()
-        .filter(|s| s != me)
-        .filter_map(|s| {
-            let stream = session::connect_to(&s)?;
-            Some(std::thread::spawn(move || (s, whose_over(stream, pid, WHOSE_WAIT))))
-        })
-        .collect();
-    let answers: Vec<(String, Option<Pane>)> = asks.into_iter().filter_map(|h| h.join().ok()).collect();
+    let mut answers: Vec<(String, Option<Pane>)> = Vec::new();
+    let mut asks = Vec::new();
+    for s in session::candidates().into_iter().filter(|s| s != me) {
+        let Some(stream) = session::connect_to(&s) else { continue };
+        let name = s.clone();
+        match std::thread::Builder::new().name("trix-whose-peer".into()).spawn(move || (s, whose_over(stream, pid, WHOSE_WAIT))) {
+            Ok(h) => asks.push((name, h)),
+            Err(e) => {
+                eprintln!("trix: couldn't ask session {name} who's asking: {e}");
+                answers.push((name, None));
+            }
+        }
+    }
+    for (name, h) in asks {
+        answers.push(h.join().unwrap_or((name, None)));
+    }
     let mut known: Vec<String> = session::candidates();
     known.extend(crate::state::saved_workspaces().into_iter().map(|(s, _)| s));
     settle(me, pid, answers, &crate::holder::live_holders(), &known, &|p| crate::platform::args_of(p).is_some_and(|a| trix_host(&a)))
