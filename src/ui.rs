@@ -5001,6 +5001,7 @@ mod tests {
             for (name, kind, state, pinned, unseen, act, branch, diff) in specs {
                 let mut a = crate::agent::test_agent(kind);
                 a.name = name.into();
+                a.cwd = "/repo".into();
                 a.pinned = pinned;
                 a.activity = act.into();
                 a.branch = branch.map(String::from);
@@ -5087,6 +5088,7 @@ mod tests {
         let mut a = crate::agent::test_agent(Kind::Claude);
         a.id = 7;
         a.name = "auth".into();
+        a.cwd = "/repo".into();
         a.activity = "approve Bash cargo test".into();
         a.branch = Some("trix/auth".into());
         a.diff = Some((1, 18, 3));
@@ -5161,6 +5163,7 @@ mod tests {
             let mut a = crate::agent::test_agent(kind);
             a.id = id;
             a.name = name.into();
+            a.cwd = "/repo".into();
             a.branch = Some(branch.into());
             a.diff = diff;
             a.set_state(state, false);
