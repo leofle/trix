@@ -541,6 +541,8 @@ fn card(f: &mut Frame, app: &App, i: usize, r: Rect, compact: bool, size: Sideba
         Some(t.accent)
     } else if a.unseen {
         Some(state_color(t, a.state))
+    } else if app.config.ui.nerd_font && size != SidebarSize::Icons {
+        Some(kind_bar_color(t, a.kind))
     } else {
         None
     };
@@ -593,8 +595,30 @@ fn card_text(f: &mut Frame, app: &App, i: usize, r: Rect, compact: bool, size: S
         return;
     }
     if mini {
-        // " 1 ⠹ name •": everything that tells agents apart and says who needs you.
         let dot = a.unseen && a.state != State::Blocked;
+        if app.config.ui.nerd_font {
+            // " 1   name    ▲ ": icon left of name, state glyph right-aligned.
+            let name_max = (r.width as usize).saturating_sub(9 + if dot { 2 } else { 0 } + if a.pinned { 2 } else { 0 });
+            let mut line = vec![
+                Span::raw(" "),
+                Span::styled(idx, idx_style),
+                Span::raw(" "),
+                Span::styled(kind_icon(a.kind), Style::new().fg(kind_icon_fg(t, a.kind, bg))),
+                Span::raw("  "),
+                Span::styled(trunc(&a.name, name_max), name_style),
+            ];
+            if a.pinned {
+                line.extend([Span::raw(" "), pin_span(app, true)]);
+            }
+            if dot {
+                line.push(Span::styled(" •", Style::new().fg(sc).add_modifier(Modifier::BOLD)));
+            }
+            let row = Rect { height: 1, ..r };
+            f.render_widget(Paragraph::new(TLine::from(line)), row);
+            f.render_widget(Paragraph::new(TLine::from(vec![Span::styled(g, gs), Span::raw(" ")])).alignment(Alignment::Right), row);
+            return;
+        }
+        // " 1 ⠹ name •": everything that tells agents apart and says who needs you.
         let name_max = (r.width as usize).saturating_sub(5 + if dot { 2 } else { 0 } + if a.pinned { 2 } else { 0 });
         let mut line = vec![
             Span::raw(" "),
@@ -615,6 +639,112 @@ fn card_text(f: &mut Frame, app: &App, i: usize, r: Rect, compact: bool, size: S
     }
     let time = fmt_dur(elapsed(a));
     let w = r.width as usize;
+    let tstyle = if matches!(a.state, State::Working | State::Blocked) { Style::new().fg(mix(sc, t.dim, 0.3)) } else { Style::new().fg(t.muted) };
+    let row1 = Rect { height: 1, ..r };
+    if app.config.ui.nerd_font {
+        let dot = a.unseen && a.state != State::Blocked;
+        let lead = if picked { Span::styled(" ✓", Style::new().fg(t.accent).add_modifier(Modifier::BOLD)) } else { Span::raw("  ") };
+        if compact {
+            // " 1 [  ] name           ▲ 12s "
+            let right_w = 2 + time.len().max(3) + 1;
+            let name_max = w.saturating_sub(8 + right_w + 1 + if a.pinned { 2 } else { 0 } + if dot { 2 } else { 0 });
+            let mut line1 = vec![
+                lead,
+                Span::styled(idx, idx_style),
+                Span::raw(" "),
+                kind_pill(t, a.kind, bg),
+                Span::raw(" "),
+                Span::styled(trunc(&a.name, name_max), name_style),
+            ];
+            if a.pinned {
+                line1.extend([Span::raw(" "), pin_span(app, true)]);
+            }
+            if dot {
+                line1.push(Span::styled(" •", Style::new().fg(sc).add_modifier(Modifier::BOLD)));
+            }
+            if let Some(by) = &a.managed_by {
+                line1.push(Span::styled(format!(" ‹{by}"), Style::new().fg(t.muted)));
+            }
+            f.render_widget(Paragraph::new(TLine::from(line1)), row1);
+            let right = TLine::from(vec![Span::styled(g, gs), Span::raw(" "), Span::styled(format!("{time:>3} "), tstyle)]);
+            f.render_widget(Paragraph::new(right).alignment(Alignment::Right), row1);
+            return;
+        }
+        // Row 1: tinted 3-cell brand pill left of the name; time on the right.
+        let name_max = w.saturating_sub(6 + time.len() + 2 + if a.pinned { 2 } else { 0 } + if dot { 2 } else { 0 });
+        let mut line1 = vec![
+            lead,
+            kind_pill(t, a.kind, bg),
+            Span::raw(" "),
+            Span::styled(trunc(&a.name, name_max), name_style),
+        ];
+        if a.pinned {
+            line1.extend([Span::raw(" "), pin_span(app, true)]);
+        }
+        if dot {
+            line1.push(Span::styled(" •", Style::new().fg(sc).add_modifier(Modifier::BOLD)));
+        }
+        if let Some(by) = &a.managed_by {
+            line1.push(Span::styled(format!(" ‹{by}"), Style::new().fg(t.muted)));
+        }
+        f.render_widget(Paragraph::new(TLine::from(line1)), row1);
+        f.render_widget(Paragraph::new(Span::styled(format!("{time} "), tstyle)).alignment(Alignment::Right), row1);
+
+        // Row 2: index centered under the pill; status glyph leading activity.
+        let act_style = match a.state {
+            State::Blocked => Style::new().fg(t.red),
+            State::Working => Style::new().fg(t.fg),
+            State::Done => Style::new().fg(mix(t.green, t.fg, 0.4)),
+            _ => Style::new().fg(t.dim),
+        };
+        let line2 = TLine::from(vec![
+            Span::raw("   "),
+            Span::styled(idx, idx_style),
+            Span::raw("  "),
+            Span::styled(g, gs),
+            Span::raw(" "),
+            Span::styled(trunc(&a.activity, w.saturating_sub(9)), act_style),
+        ]);
+        f.render_widget(Paragraph::new(line2), Rect { y: r.y + 1, height: 1, ..r });
+
+        // Row 3: sparkline · git branch · diff (kind word replaced by the pill).
+        let spark_w = spark_width(10usize.min(w.saturating_sub(7)));
+        let mut spans = vec![Span::raw("      ")];
+        spans.extend(sparkline(a, spark_w, if a.state == State::Idle || a.state == State::Exited { t.dim } else { sc }, mix(t.muted, bg, 0.4)));
+        let used = 6 + spark_w;
+        let diff = a.diff.filter(|d| d.0 > 0).map(|(_, add, del)| (format!(" +{add}"), format!(" −{del}")));
+        let diff_w = diff.as_ref().map(|(a, d)| a.width() + d.width()).unwrap_or(0);
+        if let Some(b) = &a.branch {
+            let avail = w.saturating_sub(used + diff_w + 1);
+            let lead = if diff.is_some() && avail < b.width() + 4 { " " } else { "  " };
+            let prefix_w = lead.len() + 2;
+            let git = if avail > prefix_w {
+                format!("{lead}{} {}", branch_icon(app), trunc(b, avail - prefix_w))
+            } else if avail > lead.len() {
+                format!("{lead}{}", branch_icon(app))
+            } else {
+                String::new()
+            };
+            spans.push(Span::styled(git, Style::new().fg(t.dim)));
+        }
+        let row3 = Rect { y: r.y + 2, height: 1, ..r };
+        f.render_widget(Paragraph::new(TLine::from(spans)), row3);
+        if let Some((ad, de)) = diff {
+            let width = (ad.width() + de.width()) as u16;
+            let x = r.width.saturating_sub(width + 1);
+            if x < r.width {
+                let hit = Rect { x: r.x + x, y: r.y + 2, width: width.min(r.width - x), height: 1 };
+                app.hits.diffs.borrow_mut().push((hit, a.id));
+            }
+            let diff_line = TLine::from(vec![
+                Span::styled(ad, Style::new().fg(mix(t.green, t.dim, 0.2))),
+                Span::styled(de, Style::new().fg(mix(t.red, t.dim, 0.2))),
+                Span::raw(" "),
+            ]);
+            f.render_widget(Paragraph::new(diff_line).alignment(Alignment::Right), row3);
+        }
+        return;
+    }
     let name_max = w.saturating_sub(7 + time.len() + 2 + if a.pinned { 2 } else { 0 });
     let mut line1 = vec![
         // Selected: a check by its number.
@@ -634,9 +764,7 @@ fn card_text(f: &mut Frame, app: &App, i: usize, r: Rect, compact: bool, size: S
     if let Some(by) = &a.managed_by {
         line1.push(Span::styled(format!(" ‹{by}"), Style::new().fg(t.muted)));
     }
-    let row1 = Rect { height: 1, ..r };
     f.render_widget(Paragraph::new(TLine::from(line1)), row1);
-    let tstyle = if matches!(a.state, State::Working | State::Blocked) { Style::new().fg(mix(sc, t.dim, 0.3)) } else { Style::new().fg(t.muted) };
     f.render_widget(Paragraph::new(Span::styled(format!("{time} "), tstyle)).alignment(Alignment::Right), row1);
     if compact {
         return;
@@ -745,6 +873,58 @@ fn kind_color(t: &Theme, k: Kind) -> Color {
     }
 }
 
+/// Verified Nerd Fonts 3.5.1 glyph per agent kind, for `[ui] nerd_font = true`.
+fn kind_icon(k: Kind) -> &'static str {
+    match k {
+        Kind::Claude => "\u{ec82}",       // cod-claude
+        Kind::Codex => "\u{ec81}",        // cod-openai
+        Kind::Grok => "\u{f0018}",        // md-orbit
+        Kind::OpenCode => "\u{eac4}",     // cod-code
+        Kind::Cursor => "\u{f01a7}",      // md-cube_outline
+        Kind::Copilot => "\u{f4b8}",      // oct-copilot
+        Kind::Muse => "\u{f4e6}",         // oct-infinity
+        Kind::Gemini => "\u{f0ae2}",      // md-star_four_points
+        Kind::Antigravity => "\u{f14df}", // md-rocket_launch_outline
+        Kind::Amp => "\u{f140c}",         // md-lightning_bolt_outline
+        Kind::Shell => "\u{f07b7}",       // md-console_line
+        Kind::Custom => "\u{eaf8}",       // cod-gear
+    }
+}
+
+/// Readable foreground for `k`'s icon on `bg`: keeps `kind_color` when it
+/// clears 3.0 WCAG contrast, otherwise steps toward `t.fg` so light themes
+/// and low-contrast surfaces stay crisp.
+fn kind_icon_fg(t: &Theme, k: Kind, bg: Color) -> Color {
+    let kc = kind_color(t, k);
+    let mut fg = kc;
+    for step in [0.2, 0.4, 0.6, 0.8] {
+        if contrast(fg, bg) >= 3.0 {
+            break;
+        }
+        fg = mix(kc, t.fg, step);
+    }
+    fg
+}
+
+/// Foreground and tinted chip background for `k`'s 3-cell brand pill on `base`.
+fn kind_pill_colors(t: &Theme, k: Kind, base: Color) -> (Color, Color) {
+    let kc = kind_color(t, k);
+    let bg = mix(kc, base, if t.light { 0.86 } else { 0.83 });
+    (kind_icon_fg(t, k, bg), bg)
+}
+
+/// Optically centered 3-cell brand pill (`" " + icon + " "`) for the ~1.3-cell
+/// Nerd Font glyph.
+fn kind_pill(t: &Theme, k: Kind, base: Color) -> Span<'static> {
+    let (fg, bg) = kind_pill_colors(t, k, base);
+    Span::styled(format!(" {} ", kind_icon(k)), Style::new().fg(fg).bg(bg))
+}
+
+/// Quiet kind-tinted left bar for calm sidebar cards when `nerd_font` is on.
+fn kind_bar_color(t: &Theme, k: Kind) -> Color {
+    mix(kind_color(t, k), t.surface, if t.light { 0.48 } else { 0.62 })
+}
+
 /// The widest bar count up to `room` that divides `SPARK_LEN`, so every bar
 /// covers the same number of seconds and the line spans the whole history.
 fn spark_width(room: usize) -> usize {
@@ -828,9 +1008,19 @@ fn branch_icon(app: &App) -> &'static str {
     if app.config.ui.nerd_font { BRANCH_NERD } else { BRANCH }
 }
 
-/// Where a pane's pin is: on its title, right after the corner and "─ ".
-fn pin_rect(pane: Rect) -> Rect {
-    Rect { x: pane.x + 3, y: pane.y, width: 1.min(pane.width.saturating_sub(3)), height: 1 }
+/// Where a pane's pin is: right after "╭─ " in plain Unicode mode, or in the
+/// top-right corner (" ─╮", 2 cells covering the glyph and its overhang space)
+/// when `[ui] nerd_font = true`.
+fn pin_rect(pane: Rect, nerd_font: bool) -> Rect {
+    if nerd_font {
+        if pane.width < 5 {
+            Rect { x: pane.right().saturating_sub(2), y: pane.y, width: 0, height: 1 }
+        } else {
+            Rect { x: pane.right() - 4, y: pane.y, width: 2, height: 1 }
+        }
+    } else {
+        Rect { x: pane.x + 3, y: pane.y, width: 1.min(pane.width.saturating_sub(3)), height: 1 }
+    }
 }
 
 fn pin_span(app: &App, pinned: bool) -> Span<'static> {
@@ -880,6 +1070,51 @@ fn pane_title(app: &App, a: &Agent, border: Color, width: u16, compact: bool, t:
             Some(w) => trunc(&a.name, w),
             None => a.name.clone(),
         };
+        if app.config.ui.nerd_font {
+            let mut left = vec![
+                Span::styled("─ ", Style::new().fg(border)),
+                kind_pill(t, a.kind, t.bg),
+                Span::raw(" "),
+                Span::styled(name, Style::new().fg(t.fg_bright).add_modifier(Modifier::BOLD)),
+                Span::raw("  "),
+                Span::styled(g, gs),
+                Span::raw(" "),
+            ];
+            if fit.activity && !compact && !a.activity.is_empty() {
+                left.push(Span::styled(
+                    trunc(&a.activity, 60),
+                    Style::new().fg(if a.state == State::Blocked { t.red } else { t.dim }),
+                ));
+                left.push(Span::raw(" "));
+            }
+            let mut right = vec![];
+            if fit.cwd && !compact {
+                right.push(Span::styled(format!(" {}", tilde(&a.cwd)), Style::new().fg(t.dim)));
+            }
+            if let Some(b) = a.branch.as_ref().filter(|_| fit.branch) {
+                right.push(Span::styled(format!("  {} {b}", branch_icon(app)), Style::new().fg(t.magenta)));
+            }
+            if let Some((files, add, del)) = a.diff
+                && files > 0
+                && fit.diff
+            {
+                right.push(Span::styled(format!(" +{add}"), Style::new().fg(t.green)));
+                right.push(Span::styled(format!(" −{del}"), Style::new().fg(t.red)));
+            }
+            let pin_lead = if right.is_empty() { " " } else { "  " };
+            right.push(Span::raw(pin_lead));
+            if a.pinned {
+                if fit.pinned_word {
+                    right.push(Span::styled("pinned ", Style::new().fg(PIN_RED)));
+                }
+                right.push(pin_span(app, true));
+            } else {
+                right.push(Span::styled(PIN_NERD, Style::new().fg(t.muted)));
+            }
+            right.push(Span::raw(" "));
+            right.push(Span::styled("─", Style::new().fg(border)));
+            return (TLine::from(left), TLine::from(right));
+        }
         let mut left = vec![
             Span::styled("─ ", Style::new().fg(border)),
             pin_span(app, a.pinned),
@@ -975,7 +1210,7 @@ fn focus_view(f: &mut Frame, app: &mut App, area: Rect, t: &Theme) -> Option<(u1
     let inner = block.inner(area);
     f.render_widget(block, area);
     app.hits.titles.push((Rect { height: 1, ..area }, app.agents[app.focus].id));
-    app.hits.pins.push((pin_rect(area), app.agents[app.focus].id));
+    app.hits.pins.push((pin_rect(area, app.config.ui.nerd_font), app.agents[app.focus].id));
     app.pane_size = (inner.width.max(2), inner.height.max(1));
     // Keep every agent sized to the main pane so switching is instant.
     for a in app.agents.iter_mut() {
@@ -1150,7 +1385,7 @@ fn grid_view(f: &mut Frame, app: &mut App, area: Rect, t: &Theme) -> Option<(u16
         let inner = block.inner(c);
         f.render_widget(block, c);
         app.hits.titles.push((Rect { height: 1, ..c }, app.agents[i].id));
-        app.hits.pins.push((pin_rect(c), app.agents[i].id));
+        app.hits.pins.push((pin_rect(c, app.config.ui.nerd_font), app.agents[i].id));
         app.agents[i].resize(inner.width, inner.height);
         let a = &app.agents[i];
         app.hits.panes.push((inner, a.id));
@@ -4713,5 +4948,276 @@ mod tests {
         click_on(&mut app, "enter jump");
         assert!(app.modal.is_none(), "the enter hint jumps");
         assert_eq!(app.toast.take().map(|t| t.text).as_deref(), Some("that agent is gone"), "to the selected hit");
+    }
+
+    #[test]
+    fn kind_icons_are_distinct_single_cell_and_readable_in_every_theme() {
+        let mut seen = std::collections::HashSet::new();
+        for k in Kind::ALL {
+            let icon = kind_icon(k);
+            assert_eq!(icon.width(), 1, "{k:?} icon width");
+            assert!(seen.insert(icon), "duplicate icon for {k:?}");
+        }
+        for (dir, _, text) in crate::theme::SHIPPED {
+            let t = crate::theme::from_toml(text);
+            for k in Kind::ALL {
+                for base in [t.bg, t.surface, t.surface_hi] {
+                    let (fg, bg) = kind_pill_colors(&t, k, base);
+                    assert!(
+                        contrast(fg, bg) >= 3.0,
+                        "{dir} {k:?}: pill contrast {:.2} < 3.0 (fg={fg:?} bg={bg:?})",
+                        contrast(fg, bg)
+                    );
+                }
+                let bar = kind_bar_color(&t, k);
+                assert_ne!(bar, t.surface, "{dir} {k:?}: calm bar should tint away from surface");
+            }
+            if dir == "catppuccin" {
+                for k in Kind::ALL {
+                    let (fg, _) = kind_pill_colors(&t, k, t.surface);
+                    assert_eq!(fg, kind_color(&t, k), "catppuccin mocha {k:?} keeps exact kind_color on surface");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nerd_font_sidebar_wide_compact_and_narrow() {
+        let make = |nerd_font: bool, compact: bool, mini: bool| {
+            let (tx, _rx) = std::sync::mpsc::channel();
+            let mut app = App::new(tx, "/nonexistent.sock".into(), Default::default(), "/bin/true".into(), crate::session::Out::default());
+            app.pending_restore = None;
+            app.config.ui.nerd_font = nerd_font;
+            app.sidebar_compact = compact;
+            app.sidebar_mini = mini;
+            app.theme = crate::theme::from_toml(crate::theme::SHIPPED.iter().find(|s| s.0 == "catppuccin").unwrap().2);
+            let specs = [
+                ("api", Kind::Codex, State::Working, true, false, "Edit src/routes.rs", Some("trix/api"), Some((2, 42, 7))),
+                ("auth", Kind::Claude, State::Blocked, false, false, "approve Bash cargo test", Some("trix/auth"), Some((1, 18, 3))),
+                ("docs", Kind::Gemini, State::Working, false, false, "Read README.md", Some("trix/docs"), None),
+                ("ui", Kind::Cursor, State::Done, false, true, "finished", Some("trix/ui"), Some((3, 96, 40))),
+                ("infra", Kind::Copilot, State::Idle, false, false, "ready", Some("main"), None),
+            ];
+            for (name, kind, state, pinned, unseen, act, branch, diff) in specs {
+                let mut a = crate::agent::test_agent(kind);
+                a.name = name.into();
+                a.cwd = "/repo".into();
+                a.pinned = pinned;
+                a.activity = act.into();
+                a.branch = branch.map(String::from);
+                a.diff = diff;
+                a.set_state(state, false);
+                a.unseen = unseen;
+                app.agents.push(a);
+            }
+            app.focus = 2; // docs
+            let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 32)).unwrap();
+            term.draw(|f| draw(f, &mut app)).unwrap();
+            let buf = term.backend().buffer().clone();
+            (app, buf)
+        };
+        let row_text = |buf: &Buffer, r: Rect, dy: u16| -> String {
+            (r.x..r.right()).map(|x| buf[(x, r.y + dy)].symbol()).collect()
+        };
+
+        // nerd_font = false: exact legacy layout (kind word on row 3, no calm bar on idle).
+        let (app_off, buf_off) = make(false, false, false);
+        let auth_off = app_off.hits.cards[1].0;
+        let infra_off = app_off.hits.cards[4].0;
+        assert!(row_text(&buf_off, auth_off, 2).contains("claude"), "kind word kept when nerd_font = false");
+        assert_eq!(buf_off[(infra_off.x, infra_off.y)].symbol(), " ", "no calm bar when nerd_font = false");
+        for a in &app_off.agents { a.shutdown(); }
+
+        // nerd_font = true, wide: 3-cell tinted pill, row-2 index & status+activity, kind word dropped, bar priority.
+        let (app_on, buf_on) = make(true, false, false);
+        let t = &app_on.theme;
+        let api_r = app_on.hits.cards[0].0;
+        let auth_r = app_on.hits.cards[1].0;
+        let docs_r = app_on.hits.cards[2].0;
+        let ui_r = app_on.hits.cards[3].0;
+        let infra_r = app_on.hits.cards[4].0;
+        // Pill on row 1 at cols 2..5 with tinted bg and kind icon in center.
+        let (pill_fg, pill_bg) = kind_pill_colors(t, Kind::Claude, t.surface);
+        assert_eq!(buf_on[(auth_r.x + 3, auth_r.y)].symbol(), kind_icon(Kind::Claude));
+        assert_eq!(buf_on[(auth_r.x + 3, auth_r.y)].fg, pill_fg);
+        for dx in 2..5 {
+            assert_eq!(buf_on[(auth_r.x + dx, auth_r.y)].bg, pill_bg, "3-cell pill bg at +{dx}");
+        }
+        assert!(row_text(&buf_on, auth_r, 0).contains("auth"));
+        // Row 2: index under pill, status glyph leading activity.
+        let auth_r2 = row_text(&buf_on, auth_r, 1);
+        assert_eq!(buf_on[(auth_r.x + 3, auth_r.y + 1)].symbol(), "2");
+        assert!(auth_r2.contains("▲ approve Bash cargo test"), "{auth_r2:?}");
+        // Row 3: no kind word, full branch and diff hit recorded.
+        let auth_r3 = row_text(&buf_on, auth_r, 2);
+        assert!(!auth_r3.contains("claude") && auth_r3.contains("trix/auth") && auth_r3.contains("+18"), "{auth_r3:?}");
+        assert!(app_on.hits.diffs.borrow().iter().any(|(_, id)| *id == app_on.agents[1].id));
+        // Left bar colors: blocked > focused > unseen > calm kind bar.
+        assert_eq!(buf_on[(auth_r.x, auth_r.y)].fg, t.red, "blocked wins");
+        assert_eq!(buf_on[(docs_r.x, docs_r.y)].fg, t.accent, "focused wins");
+        assert_eq!(buf_on[(ui_r.x, ui_r.y)].fg, state_color(t, State::Done), "unseen done wins");
+        assert_eq!(buf_on[(api_r.x, api_r.y)].fg, kind_bar_color(t, Kind::Codex), "calm working uses kind bar");
+        assert_eq!(buf_on[(infra_r.x, infra_r.y)].fg, kind_bar_color(t, Kind::Copilot), "calm idle uses kind bar");
+        for a in &app_on.agents { a.shutdown(); }
+
+        // nerd_font = true, compact (1-row): index + pill + name on left, status + time on right.
+        let (app_c, buf_c) = make(true, true, false);
+        let auth_c = app_c.hits.cards[1].0;
+        let line_c = row_text(&buf_c, auth_c, 0);
+        assert!(line_c.contains(&format!("2  {}  auth", kind_icon(Kind::Claude))) || line_c.contains(kind_icon(Kind::Claude)), "{line_c:?}");
+        assert_eq!(buf_c[(auth_c.x + 5, auth_c.y)].symbol(), kind_icon(Kind::Claude));
+        assert!(line_c.contains('▲'), "{line_c:?}");
+        for a in &app_c.agents { a.shutdown(); }
+
+        // nerd_font = true, narrow (18-col): index + bare icon + name left, status right.
+        let (app_n, buf_n) = make(true, false, true);
+        let auth_n = app_n.hits.cards[1].0;
+        let line_n = row_text(&buf_n, auth_n, 0);
+        assert_eq!(buf_n[(auth_n.x + 3, auth_n.y)].symbol(), kind_icon(Kind::Claude));
+        assert_eq!(buf_n[(auth_n.x + 3, auth_n.y)].bg, app_n.theme.surface, "no cramped pill bg in narrow mode");
+        assert!(line_n.contains("auth") && line_n.trim_end().ends_with('▲'), "{line_n:?}");
+        for a in &app_n.agents { a.shutdown(); }
+    }
+
+    #[test]
+    fn nerd_font_pane_title_and_right_pin_hit_area() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(tx, "/nonexistent.sock".into(), Default::default(), "/bin/true".into(), crate::session::Out::default());
+        app.pending_restore = None;
+        app.config.ui.nerd_font = true;
+        let mut a = crate::agent::test_agent(Kind::Claude);
+        a.id = 7;
+        a.name = "auth".into();
+        a.cwd = "/repo".into();
+        a.activity = "approve Bash cargo test".into();
+        a.branch = Some("trix/auth".into());
+        a.diff = Some((1, 18, 3));
+        a.set_state(State::Blocked, false);
+        app.agents.push(a);
+
+        // Focus view: pill, name, status+activity on left; pin at top-right matching hits.pins.
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(110, 12)).unwrap();
+        term.draw(|f| draw(f, &mut app)).unwrap();
+        let buf = term.backend().buffer().clone();
+        let (pin_r, pin_id) = app.hits.pins[0];
+        assert_eq!(pin_id, 7);
+        let pane_r = app.hits.titles[0].0;
+        assert_eq!(pin_r.x, pane_r.right() - 4, "pin moved to top-right corner");
+        assert_eq!(buf[(pin_r.x, pin_r.y)].symbol(), PIN_NERD, "rendered cell at pin_rect is PIN_NERD");
+        let title_row: String = (pane_r.x..pane_r.right()).map(|x| buf[(x, pane_r.y)].symbol()).collect();
+        assert!(title_row.contains(&format!(" {}  auth  ▲ approve Bash cargo test", kind_icon(Kind::Claude))), "{title_row:?}");
+        assert!(!title_row.contains("claude"), "kind word dropped in nerd_font mode: {title_row:?}");
+
+        // Clicking hits.pins toggles pinned state and shows "pinned " on the right.
+        app.handle(AppEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: pin_r.x,
+            row: pin_r.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(app.agents[0].pinned, "clicking top-right pin pins the agent");
+        term.draw(|f| draw(f, &mut app)).unwrap();
+        let buf = term.backend().buffer().clone();
+        let pinned_row: String = (pane_r.x..pane_r.right()).map(|x| buf[(x, pane_r.y)].symbol()).collect();
+        assert!(pinned_row.contains(&format!("pinned {PIN_NERD}")), "{pinned_row:?}");
+        assert_eq!(buf[(pin_r.x, pin_r.y)].symbol(), PIN_NERD, "pin stays at exact hit x when pinned");
+
+        // Narrow widths (grid tile, tight split, very narrow, tiny): pill, status, and right pin survive cleanly.
+        for w in [52u16, 32, 24, 18] {
+            let mut narrow = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, 8)).unwrap();
+            app.sidebar = false;
+            narrow.draw(|f| draw(f, &mut app)).unwrap();
+            let b = narrow.backend().buffer();
+            let (pr, _) = app.hits.pins[0];
+            let tr = app.hits.titles[0].0;
+            let line: String = (tr.x..tr.right()).map(|x| b[(x, tr.y)].symbol()).collect();
+            assert_eq!(b[(pr.x, pr.y)].symbol(), PIN_NERD, "pin at hit rect at width {w}: {line:?}");
+            assert!(line.contains(kind_icon(Kind::Claude)) && line.contains('▲'), "pill & status at width {w}: {line:?}");
+        }
+
+        // nerd_font = false: pin returns to pane.x + 3.
+        app.config.ui.nerd_font = false;
+        app.sidebar = true;
+        term.draw(|f| draw(f, &mut app)).unwrap();
+        let (legacy_pin, _) = app.hits.pins[0];
+        let legacy_pane = app.hits.titles[0].0;
+        assert_eq!(legacy_pin.x, legacy_pane.x + 3, "plain Unicode pin stays on the left");
+        for a in &app.agents { a.shutdown(); }
+    }
+
+    #[test]
+    fn nerd_font_grid_tiles_show_pills_and_clickable_right_pins() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(tx, "/nonexistent.sock".into(), Default::default(), "/bin/true".into(), crate::session::Out::default());
+        app.pending_restore = None;
+        app.config.ui.nerd_font = true;
+        app.view = View::Grid;
+        app.theme = crate::theme::from_toml(crate::theme::SHIPPED.iter().find(|s| s.0 == "catppuccin").unwrap().2);
+        let specs = [
+            (1, "auth", Kind::Claude, State::Blocked, "trix/auth", Some((1, 18, 3))),
+            (2, "api", Kind::Codex, State::Working, "trix/api", Some((2, 42, 7))),
+            (3, "docs", Kind::Gemini, State::Done, "trix/docs", None),
+            (4, "server", Kind::Shell, State::Idle, "main", None),
+        ];
+        for (id, name, kind, state, branch, diff) in specs {
+            let mut a = crate::agent::test_agent(kind);
+            a.id = id;
+            a.name = name.into();
+            a.cwd = "/repo".into();
+            a.branch = Some(branch.into());
+            a.diff = diff;
+            a.set_state(state, false);
+            app.agents.push(a);
+        }
+
+        // Wide 2x2 grid (with sidebar) and narrow 2x2 grid (sidebar stepped aside).
+        for (w, h) in [(140u16, 40u16), (60, 24)] {
+            let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+            term.draw(|f| draw(f, &mut app)).unwrap();
+            let buf = term.backend().buffer();
+            assert_eq!(app.hits.titles.len(), 4, "4 grid tiles at {w}x{h}");
+            assert_eq!(app.hits.pins.len(), 4, "4 grid pin hits at {w}x{h}");
+            for ((title_r, tid), (pin_r, pid)) in app.hits.titles.iter().zip(&app.hits.pins) {
+                assert_eq!(tid, pid);
+                let a = app.agents.iter().find(|a| a.id == *tid).unwrap();
+                let line: String = (title_r.x..title_r.right()).map(|x| buf[(x, title_r.y)].symbol()).collect();
+                // 3-cell tinted brand pill starts right after "╭─ " (tile.x + 3..6).
+                let (pill_fg, pill_bg) = kind_pill_colors(&app.theme, a.kind, app.theme.bg);
+                assert_eq!(buf[(title_r.x + 4, title_r.y)].symbol(), kind_icon(a.kind), "{line:?}");
+                assert_eq!(buf[(title_r.x + 4, title_r.y)].fg, pill_fg);
+                for dx in 3..6 {
+                    assert_eq!(buf[(title_r.x + dx, title_r.y)].bg, pill_bg, "3-cell pill bg at +{dx} on {line:?}");
+                }
+                assert!(line.contains(&a.name), "tile keeps name at {w}x{h}: {line:?}");
+                assert!(!line.contains(a.kind.label()), "kind word dropped in grid tile: {line:?}");
+                assert_eq!(pin_r.x, title_r.right() - 4, "pin in top-right corner of grid tile");
+                assert_eq!(buf[(pin_r.x, pin_r.y)].symbol(), PIN_NERD, "PIN_NERD at grid pin_rect: {line:?}");
+            }
+        }
+
+        // Clicking an unfocused grid tile's top-right pin pins and unpins that agent.
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 40)).unwrap();
+        term.draw(|f| draw(f, &mut app)).unwrap();
+        let (docs_pin, _) = app.hits.pins.iter().copied().find(|(_, id)| *id == 3).unwrap();
+        app.handle(AppEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: docs_pin.x,
+            row: docs_pin.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(app.agents.iter().find(|a| a.id == 3).unwrap().pinned, "clicking grid tile pin pins docs");
+        assert_eq!(app.agents[0].id, 3, "pinned agent moves to slot 0");
+        term.draw(|f| draw(f, &mut app)).unwrap();
+        let buf = term.backend().buffer();
+        let (docs_pin_after, _) = app.hits.pins.iter().copied().find(|(_, id)| *id == 3).unwrap();
+        assert_eq!(buf[(docs_pin_after.x, docs_pin_after.y)].fg, PIN_RED, "pinned grid tile pin turns red");
+        app.handle(AppEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: docs_pin_after.x,
+            row: docs_pin_after.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(!app.agents.iter().find(|a| a.id == 3).unwrap().pinned, "second click unpins docs");
+        for a in &app.agents { a.shutdown(); }
     }
 }
