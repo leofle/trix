@@ -623,7 +623,31 @@ pub fn raise_window(client: u32, own: &OwnTitle) -> bool {
     };
     let Some(windows) = hyprctl(&["clients", "-j"]).output().ok().filter(|o| o.status.success()) else { return false };
     let Some(address) = window_for(&String::from_utf8_lossy(&windows.stdout), &chain, own) else { return false };
-    quiet(&mut hyprctl(&["dispatch", "focuswindow", &format!("address:{address}")])).status().is_ok_and(|s| s.success())
+    let Some(tries) = focus_dispatches(&address) else { return false };
+    // An older Hyprland may answer the Lua form with an error and still
+    // exit 0: only "ok" means it was done.
+    tries.iter().any(|args| {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        hyprctl(&args).output().is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "ok")
+    })
+}
+
+/// `hyprctl`'s arguments to focus the window at `address`, in the order to
+/// try them. Hyprland 0.57 reads a dispatch as Lua (`hl.dispatch(…)`), so
+/// `focuswindow address:…` is a syntax error there and it takes
+/// `hl.dsp.focus({ window = "address:…" })`; an older one only knows
+/// `focuswindow`. Omarchy's own scripts do the same. `None` for an address
+/// that isn't `0x<hex>`: it goes inside a Lua string.
+fn focus_dispatches(address: &str) -> Option<[Vec<String>; 2]> {
+    let hex = address.strip_prefix("0x")?;
+    if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let target = format!("address:{address}");
+    Some([
+        vec!["dispatch".into(), format!("hl.dsp.focus({{ window = \"{target}\" }})")],
+        vec!["dispatch".into(), "focuswindow".into(), target],
+    ])
 }
 
 /// What `hyprctl` needs to reach the Hyprland the client is in: its
@@ -954,6 +978,17 @@ mod tests {
         assert_eq!(window_for(&one(&["~/code", "trix"]), &[77], &own).as_deref(), Some("0x1"));
         assert_eq!(window_for(&one(&["~/code", "trixie notes"]), &[77], &own).as_deref(), Some("0x0"), "none is trix's: the first");
         assert_eq!(window_for(r#"[{"pid": 77, "title": "trix"}]"#, &[77], &own), None, "no address, nothing to focus");
+    }
+
+    #[test]
+    fn focusing_tries_hyprland_s_lua_dispatch_then_the_old_one() {
+        let [lua, old] = focus_dispatches("0xaaab7374f790").unwrap();
+        assert_eq!(lua, ["dispatch", r#"hl.dsp.focus({ window = "address:0xaaab7374f790" })"#], "Hyprland 0.57");
+        assert_eq!(old, ["dispatch", "focuswindow", "address:0xaaab7374f790"], "before it");
+        assert!(focus_dispatches("0xABCdef0").is_some());
+        for bad in ["", "0x", "aaab7374f790", "0xzz", "0x1\" }) os.execute(\"x", "0x1 2", "0x12\n"] {
+            assert_eq!(focus_dispatches(bad), None, "{bad:?} never goes into the Lua string");
+        }
     }
 
     #[test]
