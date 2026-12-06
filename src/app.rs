@@ -53,6 +53,8 @@ pub enum AppEvent {
     Spend(u32, crate::usage::Spend),
     /// The live price list: read from the cache, fetched, or failed to be.
     Prices(crate::prices::Feed),
+    /// Latest trix release check: read from the cache, fetched, or failed.
+    Update(crate::update::Feed),
     /// This month's record of spend (`ledger.rs`), as it changed.
     Month(crate::ledger::Ym, crate::ledger::Month),
     /// The close dialog's look at the closing agents' worktrees came back:
@@ -327,6 +329,16 @@ pub enum Modal {
     Review(Box<crate::review::Review>),
     /// A new worktree's repository has a `.trix.toml` you haven't trusted.
     TrustSetup(Box<TrustAsk>),
+    /// A newer trix release is out: confirm running the upgrade in a new OS terminal.
+    Update(Box<UpdateAsk>),
+}
+
+/// Confirmation dialog for updating trix in a separate OS terminal window.
+pub struct UpdateAsk {
+    pub current: String,
+    pub latest: String,
+    pub plan: crate::update::Plan,
+    pub sel: usize,
 }
 
 /// alt+$: the month on screen, with historical months loaded once on open or
@@ -469,6 +481,8 @@ pub struct HitMap {
     pub new_button: Option<Rect>,
     /// The sidebar header's ✕: clears the selection.
     pub unselect: Option<Rect>,
+    /// The top bar's update pill (`↑ vX.Y.Z` or `↻ restart`).
+    pub update: Option<Rect>,
     /// The attention strip, and the agent it's about.
     pub strip: Option<(Rect, u32)>,
     /// An open menu: all of it, and the row of each item.
@@ -543,6 +557,7 @@ struct Left {
 }
 pub const RESTORE_BUTTONS: [(&str, &str); 3] = [("y", "restore"), ("n", "start fresh"), ("esc", "later")];
 pub const TRUST_BUTTONS: [(&str, &str); 3] = [("y", "trust and run"), ("n", "not this time"), ("esc", "back")];
+pub const UPDATE_BUTTONS: [(&str, &str); 3] = [("y", "update"), ("s", "skip this version"), ("esc", "later")];
 
 struct Drag {
     agent: u32,
@@ -637,6 +652,11 @@ pub struct App {
     /// The live price list, and the fetcher's settings (the config's).
     pub price_feed: crate::prices::Feed,
     price_settings: Arc<Mutex<crate::prices::Settings>>,
+    /// Latest trix release check, its config setting, and any version skipped by the user.
+    pub update_feed: crate::update::Feed,
+    update_settings: Arc<Mutex<crate::update::Settings>>,
+    pub skipped_update: Option<String>,
+    pub update_launched: Option<String>,
     pub last_title: String,
     pub pane_size: (u16, u16),
     /// Read-only terminals watching (`trix view`).
@@ -707,9 +727,11 @@ impl App {
             (crate::config::path(), crate::theme::own_path())
         };
         let price_settings = Arc::new(Mutex::new(crate::prices::Settings { enabled: config.cost.live_prices, url: config.cost.prices_url.clone() }));
-        // Tests never go online, nor read the developer's cached prices.
+        let update_settings = Arc::new(Mutex::new(crate::update::Settings { enabled: config.workspace.check_updates }));
+        // Tests never go online, nor read the developer's cached prices/updates.
         if !cfg!(test) {
             crate::prices::spawn_fetcher(price_settings.clone(), tx.clone());
+            crate::update::spawn_checker(update_settings.clone(), exe.clone(), tx.clone());
         }
         let mut app = App {
             agents: Vec::new(),
@@ -767,6 +789,10 @@ impl App {
             month_level: 0,
             price_feed: Default::default(),
             price_settings,
+            update_feed: Default::default(),
+            update_settings,
+            skipped_update: prefs.skipped_update,
+            update_launched: None,
             last_title: String::new(),
             pane_size: (80, 24),
             viewers: 0,
@@ -860,6 +886,7 @@ impl App {
                 }
                 self.sync_agent_themes();
                 *self.price_settings.lock().unwrap() = crate::prices::Settings { enabled: self.config.cost.live_prices, url: self.config.cost.prices_url.clone() };
+                *self.update_settings.lock().unwrap() = crate::update::Settings { enabled: self.config.workspace.check_updates };
                 // A budget the new settings put spend past says so, with the reload.
                 match self.check_budgets() {
                     Some(said) => self.toast(format!("config reloaded · {said}"), self.toast.as_ref().map_or(ToastKind::Info, |t| t.kind)),
@@ -1245,6 +1272,66 @@ impl App {
     /// The live price list, unless the config turned it off.
     pub fn live_prices(&self) -> Option<&crate::prices::Live> {
         self.price_feed.live.as_deref().filter(|_| self.config.cost.live_prices)
+    }
+
+    /// A newer trix release to alert the user about, unless checks are off,
+    /// the user skipped this version, or the binary on disk was already replaced.
+    pub fn available_update(&self) -> Option<&str> {
+        if !self.config.workspace.check_updates || self.binary().1 {
+            return None;
+        }
+        let latest = self.update_feed.latest.as_deref()?;
+        if !crate::update::is_newer(latest, env!("CARGO_PKG_VERSION")) {
+            return None;
+        }
+        if self.skipped_update.as_deref() == Some(latest) {
+            return None;
+        }
+        Some(latest)
+    }
+
+    /// The binary on disk has been replaced after an update became available:
+    /// offer a top-bar pill to restart onto the new version.
+    pub fn restart_for_update(&self) -> Option<&str> {
+        if !self.binary().1 {
+            return None;
+        }
+        self.update_launched
+            .as_deref()
+            .or_else(|| self.update_feed.latest.as_deref().filter(|v| crate::update::is_newer(v, env!("CARGO_PKG_VERSION"))))
+    }
+
+    /// Open the confirmation modal for the available update.
+    pub fn open_update(&mut self) {
+        let Some(latest) = self.available_update().map(str::to_string) else { return };
+        let plan = self
+            .update_feed
+            .plan
+            .clone()
+            .filter(|p| p.version == latest)
+            .unwrap_or_else(|| crate::update::detect(&self.exe, &latest));
+        self.modal = Some(Modal::Update(Box::new(UpdateAsk {
+            current: env!("CARGO_PKG_VERSION").into(),
+            latest,
+            plan,
+            sel: 0,
+        })));
+        self.dirty = true;
+    }
+
+    fn launch_update(&mut self, plan: crate::update::Plan) {
+        if cfg!(test) {
+            self.update_launched = Some(plan.version.clone());
+            self.toast(format!("opened terminal to update trix to v{}", plan.version), ToastKind::Good);
+            return;
+        }
+        match crate::update::launch_in_terminal(&plan) {
+            Ok(term) => {
+                self.update_launched = Some(plan.version.clone());
+                self.toast(format!("opened {term} to update trix to v{}", plan.version), ToastKind::Good);
+            }
+            Err(e) => self.toast(format!("couldn't open terminal: {e}"), ToastKind::Bad),
+        }
     }
 
     /// This month's spend and what it cost, every session's.
@@ -2836,6 +2923,10 @@ impl App {
                 let _ = self.check_budgets();
                 self.dirty = true;
             }
+            AppEvent::Update(feed) => {
+                self.update_feed = feed;
+                self.dirty = true;
+            }
             AppEvent::Spend(id, spend) => {
                 if let Some(i) = self.index_of(id) {
                     let a = &mut self.agents[i];
@@ -3305,6 +3396,10 @@ impl App {
                 let next = crate::settings::cycle(&Restore::ALL, &self.config.workspace.restore, forward);
                 self.set_config("workspace", "restore", next.name().into(), next == Restore::Ask);
             }
+            Row::CheckUpdates => {
+                let on = !self.config.workspace.check_updates;
+                self.set_config("workspace", "check_updates", on.into(), on);
+            }
             Row::SidebarMini => self.set_sidebar_size(self.sidebar_size().cycle(forward)),
             Row::SidebarCompact => self.set_sidebar_compact(!self.sidebar_compact),
             Row::NerdFont => {
@@ -3544,6 +3639,10 @@ impl App {
                 ask.sel = i;
                 self.modal_key(press(KeyCode::Enter));
             }
+            (DialogHit::Button(i), Some(Modal::Update(ask))) => {
+                ask.sel = i;
+                self.modal_key(press(KeyCode::Enter));
+            }
             (DialogHit::Target(to), Some(Modal::Broadcast(_, target))) => *target = to,
             (DialogHit::Result(i), Some(Modal::Search(s))) => {
                 s.sel = i;
@@ -3654,6 +3753,35 @@ impl App {
                 }
                 self.modal = Some(Modal::New(form));
                 self.launch_form();
+            }
+            Modal::Update(_) if self.dialog_hidden.get() => {}
+            Modal::Update(ask) => {
+                let press = match k.code {
+                    KeyCode::Char('y') => Some(0),
+                    KeyCode::Char('s') => Some(1),
+                    KeyCode::Enter => Some(ask.sel),
+                    _ => {
+                        if let Some(to) = move_button(ask.sel, UPDATE_BUTTONS.len(), k.code) {
+                            ask.sel = to;
+                        }
+                        None
+                    }
+                };
+                let Some(press) = press else { return };
+                let Some(Modal::Update(ask)) = self.modal.take() else { return };
+                match press {
+                    0 => self.launch_update(ask.plan),
+                    1 => {
+                        let ver = ask.latest;
+                        self.skipped_update = Some(ver.clone());
+                        if !cfg!(test) {
+                            let v = ver.clone();
+                            let _ = state::update_prefs(|p| p.skipped_update = Some(v));
+                        }
+                        self.toast(format!("skipped trix v{ver}"), ToastKind::Info);
+                    }
+                    _ => {}
+                }
             }
             // Handled above.
             Modal::Menu(_) | Modal::Settings(_) | Modal::Review(_) => {}
@@ -4305,6 +4433,17 @@ impl App {
                 }
             }
             MouseEventKind::Down(MouseButton::Left) => {
+                if let Some(r) = self.hits.update
+                    && inside(&r)
+                {
+                    if self.available_update().is_some() {
+                        self.open_update();
+                    } else if self.restart_for_update().is_some() {
+                        self.run(Action::Quit, 0);
+                    }
+                    self.dirty = true;
+                    return;
+                }
                 if let Some(&(_, action)) = self.hits.hints.iter().find(|(r, _)| inside(r)) {
                     self.run(action, 0);
                     self.dirty = true;
