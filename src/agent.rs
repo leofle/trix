@@ -11,6 +11,7 @@ use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line, Point};
 use alacritty_terminal::sync::FairMutex;
+use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config, Term, TermMode};
 use alacritty_terminal::tty;
 use alacritty_terminal::vte::ansi;
@@ -1923,17 +1924,42 @@ impl Agent {
         let term = self.term.lock();
         let grid = term.grid();
         let cols = grid.columns();
-        let blank = |l: i32| (0..cols).all(|c| matches!(grid[Line(l)][Column(c)].c, ' ' | '\0'));
-        let mut lines = grid.screen_lines() as i32;
-        while lines > 0 && blank(lines - 1) {
-            lines -= 1;
+        if cols == 0 {
+            return String::new();
         }
-        let mut text = String::new();
-        for l in (lines - 14).max(0)..lines {
-            let row = &grid[Line(l)];
-            for c in 0..cols {
-                text.push(row[Column(c)].c);
+        let blank = |l: i32| (0..cols).all(|c| matches!(grid[Line(l)][Column(c)].c, ' ' | '\0'));
+        let mut last = grid.screen_lines() as i32 - 1;
+        while last >= 0 && blank(last) {
+            last -= 1;
+        }
+        // Walk up one logical line at a time, joining rows the terminal
+        // soft-wrapped so prompts in narrow panes still match.
+        let top = -(grid.history_size() as i32);
+        let mut logical = Vec::with_capacity(14);
+        while last >= 0 && logical.len() < 14 {
+            let mut first = last;
+            while first > top && grid[Line(first - 1)][Column(cols - 1)].flags.contains(Flags::WRAPLINE) {
+                first -= 1;
             }
+            let mut line = String::new();
+            for l in first..=last {
+                let row = &grid[Line(l)];
+                for c in 0..cols {
+                    let cell = &row[Column(c)];
+                    if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
+                        continue;
+                    }
+                    let ch = if cell.c == '\0' || cell.c == '\t' { ' ' } else { cell.c };
+                    line.push(ch);
+                }
+            }
+            logical.push(line);
+            last = first - 1;
+        }
+        logical.reverse();
+        let mut text = String::new();
+        for line in logical {
+            text.push_str(&line);
             text.push('\n');
         }
         text
@@ -2132,7 +2158,13 @@ fn kind_prompt(kind: Kind, screen: &str) -> bool {
         }
         // Gemini CLI 0.68: its folder trust at start, and its approval
         // prompt's way out, as it words them.
-        Kind::Gemini => any(&["do you trust the files in this folder?", "do you trust the following folders being added", "no, suggest changes (esc)"]),
+        Kind::Gemini => {
+            let choice = |label: &str| {
+                t.lines().any(|l| l.trim_start_matches(|c: char| c.is_whitespace() || c.is_ascii_digit() || "●○❯›>│•*-.)".contains(c)).starts_with(label))
+            };
+            any(&["do you trust the files in this folder?", "do you trust the following folders being added", "no, suggest changes (esc)"])
+                || (choice("trust folder (") && choice("don't trust"))
+        }
         // Antigravity CLI 1.5.9: its sign-in and project trust at start and
         // a command's approval, as it draws them, and, as its binary words
         // them (not seen drawn), the ways out of its other approval
@@ -4757,6 +4789,55 @@ mod tests {
         a.heuristics(false);
         assert_eq!((a.state, a.activity.as_str()), (State::Idle, "idle"), "expired resize hold must not stick needs-you");
         a.shutdown();
+    }
+
+    #[test]
+    fn wrapped_gemini_trust_dialog_stays_needs_you_at_narrow_width() {
+        // Soft-wrapped at 36x12: the 38-char question wraps across two rows
+        // (with WRAPLINE), yet screen_bottom joins it back into one logical line.
+        let mut a = test_agent(Kind::Gemini);
+        a.resize(36, 12);
+        show(&a, "Do you trust the files in this folder?\n\n● 1. Trust folder (demo)\n");
+        a.on_output();
+        assert!(a.screen_bottom().contains("Do you trust the files in this folder?"), "soft-wrapped row must be joined");
+        assert!(a.screen_question(), "wrapped trust dialog must still match");
+        a.created = ago(Duration::from_secs(2));
+        a.last_output = ago(Duration::from_secs(1));
+        a.heuristics(false);
+        assert_eq!((a.state, a.activity.as_str()), (State::Blocked, "waiting for an answer"));
+
+        // Drawn wide, then resized to a tiny 40x12 pane where padded box lines
+        // soft-wrap: after the 2s resize hold expires, it must stay Blocked.
+        let mut b = test_agent(Kind::Gemini);
+        show(&b, "  │ Do you trust the files in this folder? │\n  │ ● 1. Trust folder (demo) │\n");
+        b.on_output();
+        b.created = ago(Duration::from_secs(2));
+        b.last_output = ago(Duration::from_secs(1));
+        b.heuristics(false);
+        assert_eq!(b.state, State::Blocked);
+
+        b.resize(40, 12);
+        assert!(b.screen_bottom().contains("Do you trust the files in this folder?"), "reflowed line must be joined at 40x12");
+        assert!(b.screen_question(), "reflowed trust dialog must still match at 40x12");
+        b.blocked_resize = Some(ago(Duration::from_secs(3)));
+        b.last_output = ago(Duration::from_secs(3));
+        assert_eq!(b.heuristics(false), None);
+        assert_eq!(b.state, State::Blocked, "must stay needs-you after 2s resize hold expires");
+
+        // Even when a narrow 40x12 box hard-wraps the question across bordered
+        // lines, the trust choices still keep it Blocked.
+        let mut c = test_agent(Kind::Gemini);
+        c.resize(40, 12);
+        show(
+            &c,
+            "╭──────────────────────────────────╮\n│ Do you trust the files in this   │\n│ folder?                          │\n│ ● 1. Trust folder (demo)         │\n│   2. Trust parent folder (work)  │\n│   3. Don't trust                 │\n╰──────────────────────────────────╯\n",
+        );
+        c.on_output();
+        assert!(c.screen_question(), "hard-wrapped narrow box with trust choices must match");
+
+        a.shutdown();
+        b.shutdown();
+        c.shutdown();
     }
 
     #[test]
