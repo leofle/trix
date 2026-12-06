@@ -5142,4 +5142,79 @@ mod tests {
         assert_eq!(legacy_pin.x, legacy_pane.x + 3, "plain Unicode pin stays on the left");
         for a in &app.agents { a.shutdown(); }
     }
+
+    #[test]
+    fn nerd_font_grid_tiles_show_pills_and_clickable_right_pins() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(tx, "/nonexistent.sock".into(), Default::default(), "/bin/true".into(), crate::session::Out::default());
+        app.pending_restore = None;
+        app.config.ui.nerd_font = true;
+        app.view = View::Grid;
+        app.theme = crate::theme::from_toml(crate::theme::SHIPPED.iter().find(|s| s.0 == "catppuccin").unwrap().2);
+        let specs = [
+            (1, "auth", Kind::Claude, State::Blocked, "trix/auth", Some((1, 18, 3))),
+            (2, "api", Kind::Codex, State::Working, "trix/api", Some((2, 42, 7))),
+            (3, "docs", Kind::Gemini, State::Done, "trix/docs", None),
+            (4, "server", Kind::Shell, State::Idle, "main", None),
+        ];
+        for (id, name, kind, state, branch, diff) in specs {
+            let mut a = crate::agent::test_agent(kind);
+            a.id = id;
+            a.name = name.into();
+            a.branch = Some(branch.into());
+            a.diff = diff;
+            a.set_state(state, false);
+            app.agents.push(a);
+        }
+
+        // Wide 2x2 grid (with sidebar) and narrow 2x2 grid (sidebar stepped aside).
+        for (w, h) in [(140u16, 40u16), (60, 24)] {
+            let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+            term.draw(|f| draw(f, &mut app)).unwrap();
+            let buf = term.backend().buffer();
+            assert_eq!(app.hits.titles.len(), 4, "4 grid tiles at {w}x{h}");
+            assert_eq!(app.hits.pins.len(), 4, "4 grid pin hits at {w}x{h}");
+            for ((title_r, tid), (pin_r, pid)) in app.hits.titles.iter().zip(&app.hits.pins) {
+                assert_eq!(tid, pid);
+                let a = app.agents.iter().find(|a| a.id == *tid).unwrap();
+                let line: String = (title_r.x..title_r.right()).map(|x| buf[(x, title_r.y)].symbol()).collect();
+                // 3-cell tinted brand pill starts right after "╭─ " (tile.x + 3..6).
+                let (pill_fg, pill_bg) = kind_pill_colors(&app.theme, a.kind, app.theme.bg);
+                assert_eq!(buf[(title_r.x + 4, title_r.y)].symbol(), kind_icon(a.kind), "{line:?}");
+                assert_eq!(buf[(title_r.x + 4, title_r.y)].fg, pill_fg);
+                for dx in 3..6 {
+                    assert_eq!(buf[(title_r.x + dx, title_r.y)].bg, pill_bg, "3-cell pill bg at +{dx} on {line:?}");
+                }
+                assert!(line.contains(&a.name), "tile keeps name at {w}x{h}: {line:?}");
+                assert!(!line.contains(a.kind.label()), "kind word dropped in grid tile: {line:?}");
+                assert_eq!(pin_r.x, title_r.right() - 4, "pin in top-right corner of grid tile");
+                assert_eq!(buf[(pin_r.x, pin_r.y)].symbol(), PIN_NERD, "PIN_NERD at grid pin_rect: {line:?}");
+            }
+        }
+
+        // Clicking an unfocused grid tile's top-right pin pins and unpins that agent.
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 40)).unwrap();
+        term.draw(|f| draw(f, &mut app)).unwrap();
+        let (docs_pin, _) = app.hits.pins.iter().copied().find(|(_, id)| *id == 3).unwrap();
+        app.handle(AppEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: docs_pin.x,
+            row: docs_pin.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(app.agents.iter().find(|a| a.id == 3).unwrap().pinned, "clicking grid tile pin pins docs");
+        assert_eq!(app.agents[0].id, 3, "pinned agent moves to slot 0");
+        term.draw(|f| draw(f, &mut app)).unwrap();
+        let buf = term.backend().buffer();
+        let (docs_pin_after, _) = app.hits.pins.iter().copied().find(|(_, id)| *id == 3).unwrap();
+        assert_eq!(buf[(docs_pin_after.x, docs_pin_after.y)].fg, PIN_RED, "pinned grid tile pin turns red");
+        app.handle(AppEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: docs_pin_after.x,
+            row: docs_pin_after.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(!app.agents.iter().find(|a| a.id == 3).unwrap().pinned, "second click unpins docs");
+        for a in &app.agents { a.shutdown(); }
+    }
 }
