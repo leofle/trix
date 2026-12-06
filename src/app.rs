@@ -2746,6 +2746,8 @@ impl App {
                     if let Some(prev) = self.agents[i].on_hook(&msg, focused) {
                         self.transitioned(i, prev);
                     }
+                    // Needing you may have moved it up the list.
+                    let i = self.index_of(msg.agent).unwrap_or(i);
                     // A finished turn through `notify` but never a lifecycle
                     // hook: Codex has them, they just aren't trusted yet.
                     if msg.event == "agent-turn-complete" && !self.agents[i].hooked && !self.codex_hint {
@@ -2857,7 +2859,32 @@ impl App {
         }
     }
 
+    /// Agent `i` has just come to need you (`State::Blocked`): it goes to the
+    /// top of the list, the first place after the pinned agents, as
+    /// `toggle_pin` moves one. A pinned one stays where it is. It stays where
+    /// it went once answered. Everything else that holds an agent keeps it by
+    /// id; the focus is an index, so it's set again to the same agent, never
+    /// through `set_focus`: typing goes on into the agent it went into, which
+    /// isn't marked seen by this. Where agent `i` is now.
+    fn needs_you_to_top(&mut self, i: usize) -> usize {
+        let pinned = self.agents.iter().filter(|a| a.pinned).count();
+        if self.agents[i].pinned || i <= pinned {
+            return i;
+        }
+        let focused = self.agents.get(self.focus).map(|a| a.id);
+        let a = self.agents.remove(i);
+        self.agents.insert(pinned, a);
+        if let Some(f) = focused.and_then(|f| self.index_of(f)) {
+            self.focus = f;
+        }
+        self.dirty = true;
+        pinned
+    }
+
     fn transitioned(&mut self, i: usize, prev: State) {
+        // Only needing you to go on moves an agent: not finishing, being
+        // unseen or over a budget. Staying blocked doesn't move it again.
+        let i = if self.agents[i].state == State::Blocked && prev != State::Blocked { self.needs_you_to_top(i) } else { i };
         let a = &self.agents[i];
         let looking = i == self.focus && self.term_focused;
         let needs_you = a.state == State::Blocked;
@@ -5079,6 +5106,112 @@ mod tests {
         // A new month starts over.
         app.handle(AppEvent::Month(now.next(), month(64_000_000)));
         assert_eq!(app.month_level, 1, "warned again in the new month");
+    }
+
+    /// Claude agents a, b, c… with ids 1, 2, 3…, all at work, none focused
+    /// in particular (the first is).
+    fn working_agents(names: &[&str]) -> App {
+        let mut app = test_app();
+        for (n, name) in names.iter().enumerate() {
+            let mut a = crate::agent::test_agent(Kind::Claude);
+            a.id = n as u32 + 1;
+            a.name = (*name).into();
+            // What the workspace saves it by.
+            app.specs.insert(a.id, sleeper(name, Path::new("/tmp")));
+            app.agents.push(a);
+        }
+        for id in 1..=names.len() as u32 {
+            hook(&mut app, id, "UserPromptSubmit");
+        }
+        app
+    }
+
+    fn hook(app: &mut App, agent: u32, event: &str) {
+        let msg = crate::hooks::HookMsg { agent, source: "claude".into(), event: event.into(), tool: Some("Bash".into()), detail: None, session: None, transcript: None, seq: 0 };
+        app.handle(AppEvent::Hook(msg));
+    }
+
+    fn hook_named(app: &mut App, name: &str, event: &str) {
+        let id = id_of(app, name);
+        hook(app, id, event);
+    }
+
+    fn order(app: &App) -> Vec<&str> {
+        app.agents.iter().map(|a| a.name.as_str()).collect()
+    }
+
+    fn id_of(app: &App, name: &str) -> u32 {
+        app.agents.iter().find(|a| a.name == name).unwrap().id
+    }
+
+    #[test]
+    fn an_agent_that_needs_you_goes_to_the_top() {
+        let mut app = working_agents(&["a", "b", "c", "d"]);
+        hook_named(&mut app, "c", "PermissionRequest");
+        assert_eq!(app.agents[0].state, State::Blocked);
+        assert_eq!(order(&app), ["c", "a", "b", "d"]);
+        // Two in turn: the newest first.
+        hook_named(&mut app, "d", "PermissionRequest");
+        assert_eq!(order(&app), ["d", "c", "a", "b"]);
+        // Answered, it stays where it went; still blocked, it doesn't move again.
+        hook_named(&mut app, "d", "UserPromptSubmit");
+        hook_named(&mut app, "c", "PermissionRequest");
+        assert_eq!(order(&app), ["d", "c", "a", "b"]);
+        // Already first: nothing changes.
+        hook_named(&mut app, "d", "PermissionRequest");
+        assert_eq!(order(&app), ["d", "c", "a", "b"]);
+        // Saved in that order, so a restore brings it back so.
+        let saved: Vec<String> = app.snapshot().agents.iter().map(|s| s.name.clone()).collect();
+        assert_eq!(saved, ["d", "c", "a", "b"]);
+    }
+
+    #[test]
+    fn an_agent_that_needs_you_goes_below_the_pinned_ones() {
+        let mut app = working_agents(&["a", "b", "c", "d"]);
+        app.toggle_pin(id_of(&app, "b"));
+        app.toggle_pin(id_of(&app, "d"));
+        assert_eq!(order(&app), ["b", "d", "a", "c"]);
+        hook_named(&mut app, "c", "PermissionRequest");
+        assert_eq!(order(&app), ["b", "d", "c", "a"], "first after the pinned");
+        // A pinned one that needs you stays where it is.
+        hook_named(&mut app, "d", "PermissionRequest");
+        assert_eq!(order(&app), ["b", "d", "c", "a"]);
+        // Already in the first unpinned place: nothing changes.
+        hook_named(&mut app, "c", "UserPromptSubmit");
+        hook_named(&mut app, "c", "PermissionRequest");
+        assert_eq!(order(&app), ["b", "d", "c", "a"]);
+    }
+
+    #[test]
+    fn only_needing_you_moves_an_agent() {
+        let mut app = working_agents(&["a", "b", "c"]);
+        hook_named(&mut app, "c", "Stop");
+        assert_eq!(app.agents[2].state, State::Done);
+        assert!(app.agents[2].unseen);
+        assert_eq!(order(&app), ["a", "b", "c"], "finished: no move");
+    }
+
+    #[test]
+    fn the_focus_stays_on_the_agent_you_are_in() {
+        let mut app = working_agents(&["a", "b", "c", "d"]);
+        app.set_focus(1);
+        let b = id_of(&app, "b");
+        app.drag = Some(Drag { agent: b, origin: Rect::default(), moved: false });
+        // d moves past b: b is one further down, and still the one typed into.
+        hook_named(&mut app, "d", "PermissionRequest");
+        assert_eq!(order(&app), ["d", "a", "b", "c"]);
+        assert_eq!(app.agents[app.focus].id, b);
+        assert_eq!(app.drag.as_ref().map(|d| d.agent), Some(b));
+        // The focused agent itself moving: the focus goes with it.
+        hook(&mut app, b, "PermissionRequest");
+        assert_eq!(order(&app), ["b", "d", "a", "c"]);
+        assert_eq!(app.agents[app.focus].id, b);
+        // An agent behind the focus moving to a place behind it too.
+        app.toggle_pin(id_of(&app, "a"));
+        app.set_focus(app.index_of(id_of(&app, "a")).unwrap());
+        hook_named(&mut app, "c", "PermissionRequest");
+        assert_eq!(order(&app), ["a", "c", "b", "d"]);
+        assert_eq!(app.agents[app.focus].name, "a");
     }
 
     #[test]
