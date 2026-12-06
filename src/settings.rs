@@ -23,6 +23,7 @@ pub enum Row {
     NewAgent,
     NewWorktree,
     Restore,
+    CheckUpdates,
     NotifyNeedsYou,
     NotifyDone,
     Desktop,
@@ -32,7 +33,7 @@ pub enum Row {
 }
 
 impl Row {
-    pub const ALL: [Row; 15] = [
+    pub const ALL: [Row; 16] = [
         Row::Theme,
         Row::ThemePanes,
         Row::Strip,
@@ -42,6 +43,7 @@ impl Row {
         Row::NewAgent,
         Row::NewWorktree,
         Row::Restore,
+        Row::CheckUpdates,
         Row::NotifyNeedsYou,
         Row::NotifyDone,
         Row::Desktop,
@@ -72,6 +74,7 @@ impl Row {
             Row::NewAgent => "New ones start as",
             Row::NewWorktree => "New ones in a worktree",
             Row::Restore => "Bring back the last workspace",
+            Row::CheckUpdates => "Check for trix updates",
             Row::NotifyNeedsYou | Row::SoundNeedsYou => "When one needs you",
             Row::NotifyDone | Row::SoundDone => "When one is done",
             Row::Desktop => "With a desktop notification",

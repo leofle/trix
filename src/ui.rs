@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use unicode_width::UnicodeWidthStr;
 
 use crate::agent::{Agent, Kind, SPARK_LEN, State};
-use crate::app::{App, BroadcastTarget, CONFIRM_BUTTONS, DialogHit, MenuItem, Modal, NEW_FIELDS, RESTORE_BUTTONS, Search, SidebarSize, TRUST_BUTTONS, TextInput, ToastKind, TrustAsk, View, tilde};
+use crate::app::{App, BroadcastTarget, CONFIRM_BUTTONS, DialogHit, MenuItem, Modal, NEW_FIELDS, RESTORE_BUTTONS, Search, SidebarSize, TRUST_BUTTONS, TextInput, ToastKind, TrustAsk, UPDATE_BUTTONS, UpdateAsk, View, tilde};
 use crate::folders::Folders;
 use crate::settings::{Picker, Row, Settings};
 use crate::theme::{Source as ThemeSource, Theme, contrast, mix};
@@ -142,7 +142,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         None => (None, body),
     };
 
-    top_bar(f, app, top, &t);
+    app.hits.update = top_bar(f, app, top, &t);
     if let Some((s, size)) = side {
         sidebar(f, app, s, size, &t);
     }
@@ -186,25 +186,55 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 
 // ───────────────────────────── chrome ─────────────────────────────
 
-fn top_bar(f: &mut Frame, app: &App, area: Rect, t: &Theme) {
+fn top_bar(f: &mut Frame, app: &App, area: Rect, t: &Theme) -> Option<Rect> {
     f.buffer_mut().set_style(area, Style::new().bg(t.surface));
     let count = |s: State| app.agents.iter().filter(|a| a.state == s).count();
     // Each item says how soon it goes when the bar is too narrow for both
     // sides with a clear gap between ("needs you focus" would read as one
     // phrase): the lowest rank first, whole items only.
     const KEEP: u8 = u8::MAX;
-    let mut left: Vec<(u8, Vec<Span>)> = vec![
-        (KEEP, vec![
-            Span::styled(" ◆ ", Style::new().fg(t.accent)),
-            Span::styled("trix", Style::new().fg(t.fg_bright).add_modifier(Modifier::BOLD)),
-        ]),
-        (1, vec![Span::styled(concat!(" v", env!("CARGO_PKG_VERSION")), Style::new().fg(t.muted))]),
+    // (rank, is_update_pill, spans)
+    let mut left: Vec<(u8, bool, Vec<Span>)> = vec![
+        (
+            KEEP,
+            false,
+            vec![
+                Span::styled(" ◆ ", Style::new().fg(t.accent)),
+                Span::styled("trix", Style::new().fg(t.fg_bright).add_modifier(Modifier::BOLD)),
+            ],
+        ),
+        (1, false, vec![Span::styled(concat!(" v", env!("CARGO_PKG_VERSION")), Style::new().fg(t.muted))]),
     ];
+    if let Some(ver) = app.available_update() {
+        let fg = if contrast(t.bg, t.green) >= contrast(t.fg_bright, t.green) { t.bg } else { t.fg_bright };
+        left.push((
+            5,
+            true,
+            vec![
+                Span::raw("  "),
+                Span::styled(format!(" ↑ v{ver} "), Style::new().fg(fg).bg(t.green).add_modifier(Modifier::BOLD)),
+            ],
+        ));
+    } else if let Some(ver) = app.restart_for_update() {
+        let fg = if contrast(t.bg, t.accent) >= contrast(t.fg_bright, t.accent) { t.bg } else { t.fg_bright };
+        left.push((
+            5,
+            true,
+            vec![
+                Span::raw("  "),
+                Span::styled(format!(" ↻ restart for v{ver} "), Style::new().fg(fg).bg(t.accent).add_modifier(Modifier::BOLD)),
+            ],
+        ));
+    }
     if !crate::session::is_default() {
-        left.push((4, vec![
-            Span::styled(" · ", Style::new().fg(t.muted)),
-            Span::styled(crate::session::name(), Style::new().fg(t.accent).add_modifier(Modifier::BOLD)),
-        ]));
+        left.push((
+            4,
+            false,
+            vec![
+                Span::styled(" · ", Style::new().fg(t.muted)),
+                Span::styled(crate::session::name(), Style::new().fg(t.accent).add_modifier(Modifier::BOLD)),
+            ],
+        ));
     }
     // Each label for one agent, then for more: "1 needs you", "2 need you".
     let pills = [
@@ -224,14 +254,18 @@ fn top_bar(f: &mut Frame, app: &App, area: Rect, t: &Theme) {
         let (g, gs) = glyph(app, s);
         let c = state_color(t, s);
         let bold = if s == State::Blocked { Modifier::BOLD } else { Modifier::empty() };
-        left.push((rank, vec![
-            Span::raw("   "),
-            Span::styled(format!("{g} "), gs),
-            Span::styled(format!("{n} {label}"), Style::new().fg(c).add_modifier(bold)),
-        ]));
+        left.push((
+            rank,
+            false,
+            vec![
+                Span::raw("   "),
+                Span::styled(format!("{g} "), gs),
+                Span::styled(format!("{n} {label}"), Style::new().fg(c).add_modifier(bold)),
+            ],
+        ));
     }
     if !any {
-        left.push((0, vec![Span::raw("   "), Span::styled("no agents yet", Style::new().fg(t.dim))]));
+        left.push((0, false, vec![Span::raw("   "), Span::styled("no agents yet", Style::new().fg(t.dim))]));
     }
 
     let view = match app.view {
@@ -280,20 +314,37 @@ fn top_bar(f: &mut Frame, app: &App, area: Rect, t: &Theme) {
     // The clock goes just before "needs you", the one that matters.
     right.push((7, vec![Span::styled(clock(), Style::new().fg(t.fg)), Span::raw(" ")]));
 
-    let width = |items: &[(u8, Vec<Span>)]| items.iter().flat_map(|(_, s)| s).map(|s| s.width()).sum::<usize>();
+    let left_w = |items: &[(u8, bool, Vec<Span>)]| items.iter().flat_map(|(_, _, s)| s).map(|s| s.width()).sum::<usize>();
+    let right_w = |items: &[(u8, Vec<Span>)]| items.iter().flat_map(|(_, s)| s).map(|s| s.width()).sum::<usize>();
     let gap = |right: &[(u8, Vec<Span>)]| if right.is_empty() { 0 } else { 3 };
-    while width(&left) + gap(&right) + width(&right) > area.width as usize {
-        let lowest = |items: &[(u8, Vec<Span>)]| items.iter().enumerate().filter(|(_, (r, _))| *r != KEEP).min_by_key(|(_, (r, _))| *r).map(|(i, (r, _))| (*r, i));
-        match (lowest(&left), lowest(&right)) {
+    while left_w(&left) + gap(&right) + right_w(&right) > area.width as usize {
+        let low_l = left.iter().enumerate().filter(|(_, (r, _, _))| *r != KEEP).min_by_key(|(_, (r, _, _))| *r).map(|(i, (r, _, _))| (*r, i));
+        let low_r = right.iter().enumerate().filter(|(_, (r, _))| *r != KEEP).min_by_key(|(_, (r, _))| *r).map(|(i, (r, _))| (*r, i));
+        match (low_l, low_r) {
             (Some(l), Some(r)) if r.0 < l.0 => drop(right.remove(r.1)),
             (Some(l), _) => drop(left.remove(l.1)),
             (None, Some(r)) => drop(right.remove(r.1)),
             (None, None) => break,
         }
     }
-    let line = |items: Vec<(u8, Vec<Span<'static>>)>| TLine::from(items.into_iter().flat_map(|(_, s)| s).collect::<Vec<_>>());
-    f.render_widget(Paragraph::new(line(left)), area);
-    f.render_widget(Paragraph::new(line(right)).alignment(Alignment::Right), area);
+    let mut update_hit = None;
+    let mut x = area.x;
+    for (_, is_update, spans) in &left {
+        if *is_update && spans.len() >= 2 {
+            let lead = spans[0].width() as u16;
+            let pill_w = spans[1].width() as u16;
+            let px = x.saturating_add(lead);
+            if px < area.right() && pill_w > 0 {
+                update_hit = Some(Rect { x: px, y: area.y, width: pill_w.min(area.right() - px), height: 1 });
+            }
+        }
+        x = x.saturating_add(spans.iter().map(|s| s.width()).sum::<usize>() as u16);
+    }
+    let left_line = TLine::from(left.into_iter().flat_map(|(_, _, s)| s).collect::<Vec<_>>());
+    let right_line = TLine::from(right.into_iter().flat_map(|(_, s)| s).collect::<Vec<_>>());
+    f.render_widget(Paragraph::new(left_line), area);
+    f.render_widget(Paragraph::new(right_line).alignment(Alignment::Right), area);
+    update_hit
 }
 
 /// Every time shown on screen as text: the clock and each agent's time in
@@ -2130,6 +2181,7 @@ fn modal(f: &mut Frame, app: &App, area: Rect, t: &Theme, hits: &mut Vec<(Rect, 
             restore_prompt(f, area, t, &summary, *sel, &app.dialog_hidden, hits);
         }
         Modal::TrustSetup(ask) => app.dialog_hidden.set(trust_prompt(f, area, t, ask, hits)),
+        Modal::Update(ask) => app.dialog_hidden.set(update_prompt(f, area, t, ask, hits)),
     }
 }
 
@@ -2178,6 +2230,39 @@ fn trust_prompt(f: &mut Frame, area: Rect, t: &Theme, ask: &TrustAsk, hits: &mut
     f.render_widget(Paragraph::new(lines), body);
     let row = Rect { y: inner.bottom() - 1, height: 1, ..inner };
     buttons(f, row, t, &TRUST_BUTTONS, ask.sel, t.red, hits);
+    false
+}
+
+/// Confirmation dialog for updating trix: shows the exact commands that will
+/// run in a separate OS terminal window, or hides its buttons if the window is
+/// too small to read them.
+fn update_prompt(f: &mut Frame, area: Rect, t: &Theme, ask: &UpdateAsk, hits: &mut Vec<(Rect, DialogHit)>) -> bool {
+    let text = ask.plan.describe(&ask.current);
+    let widest = text.iter().map(|l| l.width()).max().unwrap_or(0).max(buttons_width(&UPDATE_BUTTONS));
+    let w = (widest as u16 + 6).min(area.width.saturating_sub(2));
+    let rows = wrapped(&text, w.saturating_sub(4) as usize);
+    let r = centered(area, w, rows.len() as u16 + 6);
+    f.render_widget(Clear, r);
+    let block = modal_block("Update trix", t);
+    let inner = block.inner(r);
+    f.render_widget(block, r);
+    let fits = inner.height as usize >= rows.len() + 3 && inner.width >= 3;
+    if !fits {
+        let say = Paragraph::new(Span::styled("Too small to show what would run: make the window bigger. esc goes back.", Style::new().fg(t.fg))).wrap(ratatui::widgets::Wrap { trim: true });
+        f.render_widget(say, inner);
+        return true;
+    }
+    let body = Rect { x: inner.x + 1, y: inner.y + 1, width: inner.width - 2, height: rows.len() as u16 };
+    let lines: Vec<TLine> = rows
+        .into_iter()
+        .map(|l| {
+            let color = if l.starts_with("  ") { t.fg_bright } else { t.fg };
+            TLine::from(Span::styled(l, Style::new().fg(color)))
+        })
+        .collect();
+    f.render_widget(Paragraph::new(lines), body);
+    let row = Rect { y: inner.bottom() - 1, height: 1, ..inner };
+    buttons(f, row, t, &UPDATE_BUTTONS, ask.sel, t.green, hits);
     false
 }
 
@@ -2724,6 +2809,7 @@ fn setting_value(app: &App, s: &Settings, row: Row, t: &Theme) -> Vec<Span<'stat
         Row::NewAgent => text(crate::settings::start_as_text(app.config.new.agent).into(), t.fg),
         Row::NewWorktree => toggle(app.config.new.worktree),
         Row::Restore => text(crate::settings::restore_label(app.config.workspace.restore).into(), t.fg),
+        Row::CheckUpdates => toggle(app.config.workspace.check_updates),
         Row::NotifyNeedsYou => toggle(n.needs_you),
         Row::NotifyDone => toggle(n.done),
         Row::Desktop => toggle(n.desktop),
@@ -4648,7 +4734,7 @@ mod tests {
         let mut app = App::new(tx, "/nonexistent.sock".into(), Default::default(), "/bin/true".into(), crate::session::Out::default());
         app.pending_restore = None;
         let text = |app: &mut App| {
-            let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+            let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 32)).unwrap();
             term.draw(|f| draw(f, app)).unwrap();
             let buf = term.backend().buffer();
             (0..buf.area.height).map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>()).collect::<Vec<_>>().join("\n")
@@ -4656,7 +4742,7 @@ mod tests {
         app.config.notify.bell = false;
         app.open_settings();
         let shown = text(&mut app);
-        for want in ["Settings", "LOOK", "Theme", "Your terminal's colors ›", "Sidebar  alt+m", "wide", "With the terminal bell", "off", "When one is done", "chime", "Keys, mutes, a notify command"] {
+        for want in ["Settings", "LOOK", "Theme", "Your terminal's colors ›", "Sidebar  alt+m", "wide", "Check for trix updates", "With the terminal bell", "off", "When one is done", "chime", "Keys, mutes, a notify command"] {
             assert!(shown.contains(want), "{want:?} in\n{shown}");
         }
         assert_eq!(app.hits.settings_rows.len(), Row::ALL.len(), "every row on screen, each one a button");
@@ -4981,6 +5067,94 @@ mod tests {
         click_on(&mut app, "enter jump");
         assert!(app.modal.is_none(), "the enter hint jumps");
         assert_eq!(app.toast.take().map(|t| t.text).as_deref(), Some("that agent is gone"), "to the selected hit");
+    }
+
+    fn buf_text(buf: &ratatui::buffer::Buffer) -> String {
+        (0..buf.area.height)
+            .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn clicking_the_update_pill_opens_confirm_modal_and_handles_actions() {
+        let mut app = clickable_app();
+        let plan = crate::update::Plan::for_method("9.9.9", crate::update::Method::Brew { upgrade: true }, crate::update::Os::MacOs);
+        app.handle(AppEvent::Update(crate::update::Feed { latest: Some("9.9.9".into()), plan: Some(plan), error: None }));
+        let shown = buf_text(&frame(&mut app));
+        assert!(shown.contains("↑ v9.9.9"), "top bar shows update pill:\n{shown}");
+        assert!(app.hits.update.is_some());
+
+        // Clicking the rendered pill opens the confirmation modal with the exact command.
+        click_on(&mut app, "↑ v9.9.9");
+        assert!(matches!(app.modal, Some(Modal::Update(_))));
+        let modal_shown = buf_text(&frame(&mut app));
+        assert!(modal_shown.contains("Update trix") && modal_shown.contains("brew update && brew upgrade leofle/trix/trix"), "{modal_shown}");
+
+        // Clicking "later" dismisses the modal without hiding the pill.
+        click_on(&mut app, "later");
+        assert!(app.modal.is_none() && app.update_launched.is_none() && app.skipped_update.is_none());
+
+        // Clicking the pill again and confirming launches the update.
+        click_on(&mut app, "↑ v9.9.9");
+        click_on(&mut app, " y  update");
+        assert!(app.modal.is_none());
+        assert_eq!(app.update_launched.as_deref(), Some("9.9.9"));
+        assert!(app.toast.take().is_some_and(|t| t.text.contains("v9.9.9")));
+
+        // Clicking "skip this version" hides the pill.
+        click_on(&mut app, "↑ v9.9.9");
+        click_on(&mut app, "skip this version");
+        assert!(app.modal.is_none());
+        assert_eq!(app.skipped_update.as_deref(), Some("9.9.9"));
+        let after = buf_text(&frame(&mut app));
+        assert!(!after.contains("↑ v9.9.9") && app.hits.update.is_none());
+    }
+
+    #[test]
+    fn update_modal_hides_buttons_when_window_is_too_small() {
+        let mut app = clickable_app();
+        let plan = crate::update::Plan::for_method("9.9.9", crate::update::Method::Pacman, crate::update::Os::Linux);
+        app.handle(AppEvent::Update(crate::update::Feed { latest: Some("9.9.9".into()), plan: Some(plan), error: None }));
+        app.open_update();
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 8)).unwrap();
+        term.draw(|f| draw(f, &mut app)).unwrap();
+        assert!(app.dialog_hidden.get(), "too small to show all pacman commands");
+        app.handle(AppEvent::Key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE)));
+        assert!(matches!(app.modal, Some(Modal::Update(_))) && app.update_launched.is_none(), "y must not act unseen");
+    }
+
+    #[test]
+    fn restart_pill_replaces_update_pill_after_binary_is_replaced() {
+        let dir = std::env::temp_dir().join(format!("trix-ui-restart-pill-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("trix");
+        std::fs::write(&exe, b"old-trix").unwrap();
+
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(tx, "/nonexistent.sock".into(), Default::default(), exe.clone(), crate::session::Out::default());
+        app.pending_restore = None;
+        let mut a = crate::agent::test_agent(Kind::Claude);
+        a.id = 1;
+        a.name = "a".into();
+        a.set_state(State::Idle, false);
+        app.agents.push(a);
+
+        let plan = crate::update::Plan::for_method("9.9.9", crate::update::Method::Brew { upgrade: true }, crate::update::Os::MacOs);
+        app.handle(AppEvent::Update(crate::update::Feed { latest: Some("9.9.9".into()), plan: Some(plan), error: None }));
+        assert!(buf_text(&frame(&mut app)).contains("↑ v9.9.9"));
+
+        // Replace binary on disk (new inode, as brew/pacman upgrade does).
+        let next = dir.join("trix.new");
+        std::fs::write(&next, b"new-trix-9.9.9").unwrap();
+        std::fs::rename(&next, &exe).unwrap();
+
+        let shown = buf_text(&frame(&mut app));
+        assert!(!shown.contains("↑ v9.9.9") && shown.contains("↻ restart for v9.9.9"), "{shown}");
+        click_on(&mut app, "↻ restart for v9.9.9");
+        assert!(matches!(app.modal, Some(Modal::ConfirmQuit(_))), "clicking restart opens quit confirm while agents live");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

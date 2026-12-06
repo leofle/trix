@@ -211,9 +211,17 @@ impl Restore {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Workspace {
     pub restore: Restore,
+    /// Check GitHub releases daily and show a top-bar pill when a newer trix is out.
+    pub check_updates: bool,
+}
+
+impl Default for Workspace {
+    fn default() -> Self {
+        Workspace { restore: Restore::Ask, check_updates: true }
+    }
 }
 
 /// The attention strip: the bar over your pane that says another agent
@@ -469,6 +477,7 @@ struct FileTheme {
 #[serde(deny_unknown_fields)]
 struct FileWorkspace {
     restore: Option<String>,
+    check_updates: Option<bool>,
 }
 
 #[derive(Deserialize, Default)]
@@ -590,8 +599,9 @@ pub fn parse(text: &str, dir: &Path) -> Result<Config, String> {
         None => SessionOpts::default(),
         Some(s) => SessionOpts { idle_after: crate::idle::parse_after(s).map_err(|e| format!("session.idle_after: {e}"))? },
     };
+    let check_updates = f.workspace.check_updates.unwrap_or(true);
     let triage = triage_opts(f.triage)?;
-    Ok(Config { keys: Keys::from_file(f.keys)?, notify, sound, strip, new, theme, ui, workspace: Workspace { restore }, cost, worktree, session, triage })
+    Ok(Config { keys: Keys::from_file(f.keys)?, notify, sound, strip, new, theme, ui, workspace: Workspace { restore, check_updates }, cost, worktree, session, triage })
 }
 
 fn triage_opts(f: FileTriage) -> Result<TriageOpts, String> {
@@ -1331,5 +1341,13 @@ mod tests {
         let e = sound("[sound]\nneeds_you = \"marimbo\"\n").unwrap_err();
         assert!(e.starts_with("sound.needs_you: no file at ") && e.contains("marimbo") && e.contains("chime, bell, drop, knock, marimba") && e.contains("off"), "{e}");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn workspace_check_updates_setting() {
+        let dir = Path::new("/nonexistent");
+        assert!(parse("", dir).unwrap().workspace.check_updates, "enabled by default");
+        assert!(!parse("[workspace]\ncheck_updates = false\n", dir).unwrap().workspace.check_updates);
+        assert!(parse("[workspace]\ncheck_updates = true\n", dir).unwrap().workspace.check_updates);
     }
 }

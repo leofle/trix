@@ -396,6 +396,7 @@ scrollback = 5000                 # lines each pane keeps to scroll back through
 
 [workspace]
 restore = "always"                # a fresh trix and the saved workspace: "ask" (default), "always", "never"
+check_updates = false             # don't check GitHub for newer trix releases (on by default)
 
 [cost]
 budget = 25                       # USD for the whole workspace (none by default)
@@ -444,7 +445,7 @@ idle_after = "8h"                 # when `trix ls` flags a session left alone: l
 - **`[theme] panes = false`** keeps a theme of trix's own to its bars, sidebar and cards (see [Themes](#themes)).
 - **`[ui] nerd_font = true`** draws each agent's kind icon in a tinted 3-cell brand pill beside its name — in wide and compact sidebar cards (replacing the kind word, with the state glyph leading the activity row and a quiet kind-tinted bar on calm cards), in narrow sidebar rows, and in every pane title (moving the clickable pin to the top-right corner). It also uses Nerd Font glyphs for the pin and git branch instead of plain Unicode (`⚲`, `⎇`). Turn it on only if your terminal's font is a Nerd Font: trix can't see the font, and without one the icons show as empty boxes.
 - **`[ui] scrollback`** is how many lines each pane keeps above its screen: what you scroll back through, what search (`alt+f`) looks in, and what `trix read` reads. It is most of what a pane costs in memory, about 24 bytes a character cell. 10,000 lines of a 170-column pane is some 40 MB once it fills up, so a dozen long-running agents can take half a gigabyte between them. Fewer lines use less. A change reaches the panes open now: fewer drops their oldest lines at once.
-- **`[workspace] restore`** answers the question a fresh trix asks about the saved workspace (see [Restore](#restore)).
+- **`[workspace] restore`** answers the question a fresh trix asks about the saved workspace (see [Restore](#restore)). **`check_updates`** checks GitHub Releases daily (cached in `~/.cache/trix/update.json`) and shows a clickable `↑ vX.Y.Z` badge on the top bar when a newer release is out; clicking it opens a confirmation dialog showing the detected upgrade command (Homebrew, `pacman`, or the verified release archive) and runs it in a separate terminal window.
 - **`[cost]`** sets the budgets and prices in [Cost and tokens](#cost-and-tokens). A price under `[cost.prices]` applies to the model of that name, or to models whose name starts with it (`"gpt-6"` covers `gpt-6-luna`), ahead of the live list and trix's own. `live_prices` and `prices_url` are for the [live list](#cost-and-tokens).
 - **`[worktree]`** sets the ports of [runnable worktrees](#runnable-worktrees). The default base sits below the ports Linux and macOS hand out on their own. What a repository's worktrees run and copy lives in its `.trix.toml`, not here. `on_close` is `"ask"` (the default: the close dialog's `r` and the kept-worktree toast, see [Review](#review)) or `"keep"` (neither). There's no `"remove"`: a worktree goes only when you say so.
 - **`[session] idle_after`** is how long a session can go with nobody attached and nothing happening before `trix ls` flags it, and how long an agent can need you before it's flagged more strongly (see [Sessions](#sessions)). A trix from before this key was added can't reload a config that has it.

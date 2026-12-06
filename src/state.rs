@@ -242,6 +242,9 @@ pub struct Prefs {
     /// Claude context windows learned per model (see usage.rs).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub context_windows: std::collections::BTreeMap<String, u64>,
+    /// Update version the user chose to skip from the update prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped_update: Option<String>,
 }
 
 impl Prefs {
@@ -470,10 +473,12 @@ mod tests {
         assert!(load_prefs_from(&path).sidebar_mini, "unknown fields don't throw the rest away");
         let mut learned = Prefs::default();
         learned.context_windows.insert("claude-opus-5-5".into(), 1_000_000);
+        learned.skipped_update = Some("1.9.0".into());
         store_prefs_at(&path, &learned).unwrap();
-        assert_eq!(load_prefs_from(&path), learned, "learned context windows are kept");
+        assert_eq!(load_prefs_from(&path), learned, "learned context windows and skipped update are kept");
         store_prefs_at(&path, &Prefs::default()).unwrap();
-        assert!(!std::fs::read_to_string(&path).unwrap().contains("context_windows"), "and left out when there are none");
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("context_windows") && !raw.contains("skipped_update"), "and left out when unset");
         std::fs::write(&path, "garbage").unwrap();
         assert_eq!(load_prefs_from(&path), Prefs::default());
         let _ = std::fs::remove_dir_all(dir);
