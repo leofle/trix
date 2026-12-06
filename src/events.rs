@@ -91,7 +91,7 @@ pub fn subscribe(app: &mut App, mut stream: UnixStream, targets: &[String]) {
     } else {
         let mut ids = Vec::new();
         for t in targets {
-            match crate::control::resolve(app.agents.iter().map(|a| a.name.as_str()), t) {
+            match crate::control::resolve_numbered(app.agents.iter().enumerate().map(|(i, a)| (a.name.as_str(), app.agent_number(i))), t) {
                 Ok(i) => ids.push(app.agents[i].id),
                 Err(e) => return crate::control::reply(&mut stream, &Reply { code: 1, err: e, ..Default::default() }),
             }
@@ -126,7 +126,7 @@ pub fn subscribe(app: &mut App, mut stream: UnixStream, targets: &[String]) {
     });
     for (i, a) in app.agents.iter().enumerate() {
         if only.as_ref().is_none_or(|ids| ids.contains(&a.id)) {
-            let _ = tx.try_send(agent_event("present", a, i + 1, None).to_string());
+            let _ = tx.try_send(agent_event("present", a, app.agent_number(i), None).to_string());
         }
     }
     app.subscribers.push(Subscriber { tx, only, peer, lost, writer });
@@ -174,21 +174,22 @@ pub fn publish(app: &mut App) {
     }
     for (i, a) in app.agents.iter_mut().enumerate() {
         let changes = std::mem::take(&mut a.changes);
+        let num = if a.number > 0 { a.number } else { i + 1 };
         let a = &*a;
         match app.published.get_mut(&a.id) {
             None => {
-                events.push((a.id, agent_event("spawned", a, i + 1, None).to_string()));
+                events.push((a.id, agent_event("spawned", a, num, None).to_string()));
                 app.published.insert(a.id, published(a));
             }
             Some(p) if p.prev_id.is_some() => {
-                let mut v = agent_event("restarted", a, i + 1, Some(p.state));
+                let mut v = agent_event("restarted", a, num, Some(p.state));
                 v["prev_id"] = json!(p.prev_id.take());
                 events.push((a.id, v.to_string()));
                 (p.name, p.state) = (a.name.clone(), a.state);
             }
             Some(p) => {
                 if p.name != a.name {
-                    let mut v = agent_event("renamed", a, i + 1, None);
+                    let mut v = agent_event("renamed", a, num, None);
                     v["prev_name"] = json!(p.name);
                     events.push((a.id, v.to_string()));
                     p.name = a.name.clone();
@@ -196,7 +197,7 @@ pub fn publish(app: &mut App) {
                 // Each change as it happened; the last with what it does now.
                 let n = changes.len();
                 for (k, (from, to, activity)) in changes.into_iter().enumerate() {
-                    let mut v = agent_event("state", a, i + 1, Some(from));
+                    let mut v = agent_event("state", a, num, Some(from));
                     v["state"] = json!(state_label(to));
                     if k + 1 < n {
                         v["activity"] = json!(activity);
@@ -205,7 +206,7 @@ pub fn publish(app: &mut App) {
                     p.state = to;
                 }
                 if p.state != a.state {
-                    events.push((a.id, agent_event("state", a, i + 1, Some(p.state)).to_string()));
+                    events.push((a.id, agent_event("state", a, num, Some(p.state)).to_string()));
                     p.state = a.state;
                 }
             }
