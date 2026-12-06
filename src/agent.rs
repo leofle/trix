@@ -311,9 +311,8 @@ pub struct Agent {
     /// Last Esc/Enter the human pressed while this agent was blocked.
     pub dismissed_at: Option<Instant>,
     last_resize: Instant,
-    /// Last resize while `State::Blocked`: holds a screen-detected prompt
-    /// across the redraw (and in tiny panes where it wraps) until the screen
-    /// settles with the prompt back or the human answers.
+    /// Last resize while `State::Blocked` with a prompt on screen: holds
+    /// screen-based disappearance heuristics across the 2s redraw window.
     blocked_resize: Option<Instant>,
     pub activity: String,
     pub last_prompt: Option<String>,
@@ -1212,10 +1211,16 @@ impl Agent {
         if self.size == (cols, lines) {
             return;
         }
-        self.size = (cols, lines);
         let now = Instant::now();
+        // Only arm the redraw hold if a prompt is on screen before the resize
+        // (or a prior resize's 2s hold is still active during a multi-step
+        // resize), so resizing right after answering/dismissing never re-arms it.
+        let hold = self.state == State::Blocked
+            && (self.screen_prompt_active()
+                || self.blocked_resize.is_some_and(|t| now.duration_since(t) < Duration::from_secs(2)));
+        self.size = (cols, lines);
         self.last_resize = now;
-        if self.state == State::Blocked {
+        if hold {
             self.blocked_resize = Some(now);
         }
         self.io.resize((cols, lines));
@@ -1666,22 +1671,17 @@ impl Agent {
             };
             return self.set_state(State::Blocked, focused);
         }
-        // Once a resize has settled and the prompt is back on screen, normal
-        // disappearance detection takes over again.
-        if let Some(t) = self.blocked_resize
-            && now.duration_since(t) >= Duration::from_secs(2)
-            && quiet >= Duration::from_millis(500)
-            && if self.kind == Kind::Antigravity && self.hooked { self.screen_kind_prompt() } else { self.screen_question() }
-        {
+        // Hold screen-based disappearance heuristics only for the 2s resize
+        // redraw window so a closed dialog can never stay stuck in `Blocked`.
+        if self.blocked_resize.is_some_and(|t| now.duration_since(t) >= Duration::from_secs(2)) {
             self.blocked_resize = None;
         }
-        let resize_hold = self.blocked_resize.is_some();
-        let resizing = self.blocked_resize.is_some_and(|t| now.duration_since(t) < Duration::from_secs(2));
+        let resizing = self.blocked_resize.is_some();
 
         // Antigravity runs no hook for a tool you decline (1.5.9): the turn
         // ends there, its prompt gone and the screen still. One you allow
         // runs on, with its spinner and then its `PostToolUse`.
-        if self.kind == Kind::Antigravity && self.hooked && self.state == State::Blocked && self.pending_tool.is_some() && quiet > Duration::from_secs(2) && !resize_hold && !self.screen_kind_prompt() {
+        if self.kind == Kind::Antigravity && self.hooked && self.state == State::Blocked && self.pending_tool.is_some() && quiet > Duration::from_secs(2) && !resizing && !self.screen_kind_prompt() {
             self.pending_tool = None;
             self.activity = "declined".into();
             return self.set_state(State::Idle, focused);
@@ -1689,7 +1689,7 @@ impl Agent {
         if self.kind.prompts_only_on_screen() {
             // The agent's prose ("would you like to…") can stay on screen
             // after the prompt goes: only its own prompt wording keeps it.
-            if self.hooked && self.state == State::Blocked && quiet > Duration::from_secs(2) && !resize_hold && !self.screen_kind_prompt() {
+            if self.hooked && self.state == State::Blocked && quiet > Duration::from_secs(2) && !resizing && !self.screen_kind_prompt() {
                 self.activity = "working".into();
                 return self.set_state(State::Working, focused);
             }
@@ -1738,7 +1738,7 @@ impl Agent {
             if self.state == State::Blocked
                 && self.dismissed_at.is_some_and(|t| t > self.state_since && t.elapsed() > Duration::from_secs(2))
                 && quiet > Duration::from_secs(2)
-                && !resize_hold
+                && !resizing
                 && !self.screen_question()
             {
                 self.activity = "dismissed".into();
@@ -1771,7 +1771,7 @@ impl Agent {
             }
             // Unhooked agents only become blocked from what the screen shows,
             // so once the prompt is gone and output settles, they're not.
-            State::Blocked if quiet > Duration::from_secs(2) && !resize_hold && !self.screen_question() => {
+            State::Blocked if quiet > Duration::from_secs(2) && !resizing && !self.screen_question() => {
                 self.activity = "idle".into();
                 self.set_state(State::Idle, focused)
             }
@@ -1815,6 +1815,10 @@ impl Agent {
 
     fn screen_question(&self) -> bool {
         if self.kind.prompts_only_on_screen() { self.screen_kind_prompt() } else { self.screen_needs_input() }
+    }
+
+    fn screen_prompt_active(&self) -> bool {
+        if self.kind == Kind::Antigravity && self.hooked { self.screen_kind_prompt() } else { self.screen_question() }
     }
 
     fn screen_prompts(&self) -> (bool, bool) {
@@ -4713,6 +4717,8 @@ mod tests {
         a.last_output = ago(Duration::from_secs(10));
         a.resize(40, 12);
         show(&a, "\x1b[2J\x1b[H");
+        a.on_output();
+        a.last_output = ago(Duration::from_secs(10));
         assert_eq!(a.heuristics(false), None);
         assert_eq!(a.state, State::Blocked, "immediate post-resize redraw must not drop needs-you");
 
@@ -4722,33 +4728,97 @@ mod tests {
         assert_eq!(a.heuristics(false), None);
         assert_eq!(a.state, State::Blocked, "redraw burst must not drop needs-you");
 
-        // Even after settling in a tiny pane where the dialog wraps and stops
-        // matching, no input was sent so it stays blocked.
+        // A chained resize during the 2s window keeps the hold active across a sweep.
         a.burst.clear();
-        a.blocked_resize = Some(ago(Duration::from_secs(5)));
+        a.resize(60, 16);
+        assert!(a.blocked_resize.is_some());
         a.last_output = ago(Duration::from_secs(4));
         assert_eq!(a.heuristics(false), None);
-        assert_eq!(a.state, State::Blocked, "wrapped dialog in tiny pane stays needs-you");
+        assert_eq!(a.state, State::Blocked, "multi-step resize stays needs-you");
 
-        // Resized back and redrawn: once settled with the dialog back on screen,
-        // the resize hold clears, and answering it transitions to idle.
+        // Once the 2s resize window expires and the dialog is back on screen,
+        // it stays blocked and the hold expires.
         a.resize(120, 35);
         show(&a, "\x1b[2J\x1b[HDo you trust the files in this folder?\n\n● 1. Trust folder (demo)\n  2. Trust parent folder (work)\n  3. Don't trust\n");
+        a.on_output();
         a.blocked_resize = Some(ago(Duration::from_secs(3)));
         a.last_output = ago(Duration::from_secs(1));
         assert_eq!(a.heuristics(false), None);
         assert_eq!(a.state, State::Blocked);
-        assert!(a.blocked_resize.is_none(), "hold clears once dialog is back and settled");
+        assert!(a.blocked_resize.is_none(), "hold expires after the 2s resize window");
 
-        // Answering clears needs-you (including directly from a tiny resized pane).
+        // Once the 2s resize window expires with no prompt on screen, needs-you
+        // clears instead of holding forever.
         a.resize(40, 12);
-        show(&a, "\x1b[2J\x1b[H");
+        show(&a, "\x1b[2J\x1b[H> \n");
+        a.on_output();
+        a.blocked_resize = Some(ago(Duration::from_secs(3)));
+        a.last_output = ago(Duration::from_secs(3));
+        a.heuristics(false);
+        assert_eq!((a.state, a.activity.as_str()), (State::Idle, "idle"), "expired resize hold must not stick needs-you");
+        a.shutdown();
+    }
+
+    #[test]
+    fn answer_followed_by_resize_does_not_stick_needs_you() {
+        // Unhooked Gemini: answered, prompt gone, then resized within 2s (e.g. alt+g).
+        let mut a = test_agent(Kind::Gemini);
+        show(&a, "Do you trust the files in this folder?\n\n● 1. Trust folder (demo)\n");
+        a.on_output();
+        a.created = ago(Duration::from_secs(2));
+        a.last_output = ago(Duration::from_secs(1));
+        a.heuristics(false);
+        assert_eq!(a.state, State::Blocked);
+
         a.user_input(b"1\r".to_vec());
         show(&a, "\x1b[2J\x1b[H> \n");
+        a.on_output();
+        // Resize happens during the 2s settle window while state is still Blocked.
+        a.resize(60, 20);
+        assert!(a.blocked_resize.is_none(), "resize with prompt already gone must not arm hold");
         a.last_output = ago(Duration::from_secs(3));
         a.heuristics(false);
         assert_eq!((a.state, a.activity.as_str()), (State::Idle, "idle"));
         a.shutdown();
+
+        // Even if a resize lands right after user_input before the screen clears,
+        // the 2s hold expires and does not hold needs-you forever.
+        let mut b = test_agent(Kind::Gemini);
+        show(&b, "Do you trust the files in this folder?\n\n● 1. Trust folder (demo)\n");
+        b.on_output();
+        b.created = ago(Duration::from_secs(2));
+        b.last_output = ago(Duration::from_secs(1));
+        b.heuristics(false);
+        assert_eq!(b.state, State::Blocked);
+
+        b.user_input(b"1\r".to_vec());
+        b.resize(60, 20);
+        assert!(b.blocked_resize.is_some());
+        show(&b, "\x1b[2J\x1b[H> \n");
+        b.on_output();
+        b.blocked_resize = Some(ago(Duration::from_secs(3)));
+        b.last_output = ago(Duration::from_secs(3));
+        b.heuristics(false);
+        assert_eq!((b.state, b.activity.as_str()), (State::Idle, "idle"));
+        b.shutdown();
+
+        // Hooked agent dismissed with Esc, then resized within 2s.
+        let mut c = test_agent(Kind::Claude);
+        c.on_hook(&claude("PermissionRequest", Some("Bash"), Some("rm -rf /tmp/x")), false);
+        show(&c, "Allow command?\n❯ 1. Yes\n");
+        c.on_output();
+        assert_eq!(c.state, State::Blocked);
+        c.state_since = ago(Duration::from_secs(10));
+        c.dismissed_at = Some(ago(Duration::from_secs(3)));
+        c.user_input(vec![0x1b]);
+        show(&c, "\x1b[2J\x1b[H> \n");
+        c.on_output();
+        c.resize(60, 20);
+        assert!(c.blocked_resize.is_none(), "dismissed prompt gone before resize must not arm hold");
+        c.last_output = ago(Duration::from_secs(3));
+        c.heuristics(false);
+        assert_eq!((c.state, c.activity.as_str()), (State::Idle, "dismissed"));
+        c.shutdown();
     }
 
     #[test]

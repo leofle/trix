@@ -2039,15 +2039,31 @@ impl App {
             }
         }
         found.sort_by_key(|(id, m, _)| (m.pos, *id));
+        // Reserve saved bound numbers before handing out new ones so an older
+        // holder (`number == 0`) earlier in `pos` order cannot steal a later
+        // holder's saved number.
+        let mut used: std::collections::HashSet<usize> = (0..self.agents.len()).map(|i| self.agent_number(i)).collect();
+        let mut assigned = Vec::with_capacity(found.len());
+        for (_, meta, _) in &found {
+            if meta.number > 0 && used.insert(meta.number) {
+                assigned.push(Some(meta.number));
+            } else {
+                assigned.push(None);
+            }
+        }
         let mut focus = None;
         let n = found.len();
-        for (id, meta, r) in found {
+        for ((id, meta, r), saved_num) in found.into_iter().zip(assigned) {
             // Notes from a newer trix, or none: still a terminal worth having.
             let kind = Kind::from_label(&meta.kind).unwrap_or(Kind::Custom);
             let base = if meta.name.is_empty() { kind.label() } else { meta.name.as_str() };
             let name = self.unique_name(base);
             let mut agent = Agent::reattach_replayed(kind, name, &meta, *r);
-            agent.number = if meta.number > 0 && !(0..self.agents.len()).any(|i| self.agent_number(i) == meta.number) { meta.number } else { self.next_number() };
+            agent.number = saved_num.unwrap_or_else(|| {
+                let num = (1..).find(|n| !used.contains(n)).unwrap();
+                used.insert(num);
+                num
+            });
             // A setup that hadn't finished comes back with what it was for.
             let setup = meta.pending_setup().cloned();
             let prompt = setup.as_ref().and(meta.first_prompt.clone());

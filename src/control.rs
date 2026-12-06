@@ -658,11 +658,6 @@ pub(crate) fn caller_name(app: &App, from: Option<u32>) -> Option<String> {
     app.agents.iter().find(|a| a.id == id).map(|a| a.name.clone())
 }
 
-/// An agent by exact name, or by its number in the sidebar.
-pub fn resolve<'a>(names: impl ExactSizeIterator<Item = &'a str> + Clone, target: &str) -> Result<usize, String> {
-    resolve_numbered(names.enumerate().map(|(i, n)| (n, i + 1)), target)
-}
-
 /// An agent by exact name, or by its bound number.
 pub fn resolve_numbered<'a>(agents: impl ExactSizeIterator<Item = (&'a str, usize)> + Clone, target: &str) -> Result<usize, String> {
     let exact: Vec<usize> = agents.clone().enumerate().filter(|(_, (n, _))| *n == target).map(|(i, _)| i).collect();
@@ -1682,8 +1677,9 @@ mod tests {
 
     #[test]
     fn resolves_names_then_numbers() {
+        let resolve = |ns: &[&str], t: &str| resolve_numbered(ns.iter().enumerate().map(|(i, &n)| (n, i + 1)), t);
         let names = ["web", "api", "2", "api-2"];
-        let r = |t: &str| resolve(names.iter().copied(), t);
+        let r = |t: &str| resolve(&names, t);
         assert_eq!(r("api"), Ok(1));
         assert_eq!(r("2"), Ok(2), "a name wins over a number");
         assert_eq!(r("4"), Ok(3));
@@ -1692,8 +1688,8 @@ mod tests {
         assert!(r("0").is_err());
         assert!(r("ap").is_err(), "no prefix matching");
         let twins = ["x", "x"];
-        assert!(resolve(twins.iter().copied(), "x").unwrap_err().contains("2 agents"));
-        assert!(resolve([].iter().copied(), "x").unwrap_err().contains("empty"));
+        assert!(resolve(&twins, "x").unwrap_err().contains("2 agents"));
+        assert!(resolve(&[], "x").unwrap_err().contains("empty"));
     }
 
     #[test]
