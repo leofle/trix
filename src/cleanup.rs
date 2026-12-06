@@ -207,7 +207,12 @@ pub fn assess_with(path: &Path, caps: Caps) -> Result<Assessment, String> {
     let (staged, unstaged, untracked) = counts(&git(&top, &["--no-optional-locks", "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"])?);
     let current = git(&top, &["branch", "--show-current"]).ok().filter(|b| !b.is_empty());
     let detached = current.is_none();
-    let orphans = if detached { git(&top, &["rev-list", "--count", "HEAD", "--not", "--branches", "--remotes", "--tags"]).ok().and_then(|n| n.parse().ok()).unwrap_or(0) } else { 0 };
+    let orphans = if detached {
+        let n = git(&top, &["rev-list", "--count", "HEAD", "--not", "--branches", "--remotes", "--tags"])?;
+        n.parse().map_err(|_| format!("couldn't count commits on no branch: {n}"))?
+    } else {
+        0
+    };
     let bases = bases(&top);
     let mut names: Vec<String> = current.into_iter().collect();
     if let Some(m) = made_on(&top).filter(|m| !names.contains(m) && exists(&top, &format!("refs/heads/{m}"))) {
@@ -584,5 +589,30 @@ pub(crate) mod tests {
         commit(&wt, "late.txt", "after the check\n", "late");
         assert!(delete_merged(&root, &b).unwrap_err().contains("moved"));
         assert!(!sh(&root, &["branch", "--list", "trix/w"]).is_empty());
+    }
+
+    #[test]
+    fn untracked_files_are_counted_even_when_git_hides_them() {
+        let (root, wt) = repo("untracked-hidden");
+        sh(&root, &["config", "status.showUntrackedFiles", "no"]);
+        std::fs::write(wt.join("secret.txt"), "not tracked\n").unwrap();
+        let a = assess_with(&wt, ALL).unwrap();
+        assert_eq!(a.untracked, 1);
+        assert!(a.keeps().unwrap().contains("1 untracked"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn failed_orphan_count_fails_assessment_instead_of_zero() {
+        let (root, wt) = repo("orphan-err");
+        sh(&wt, &["checkout", "-q", "--detach"]);
+        commit(&wt, "only.txt", "orphan\n", "orphan");
+        // A broken ref causes `rev-list ... --not --branches --remotes --tags`
+        // to fail while `git status` still succeeds.
+        let broken = root.join(".git/refs/tags/broken");
+        std::fs::create_dir_all(broken.parent().unwrap()).unwrap();
+        std::fs::write(&broken, "0000000000000000000000000000000000000000\n").unwrap();
+        assert!(assess_with(&wt, ALL).is_err(), "cannot tell orphan count must not be treated as 0");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

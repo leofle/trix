@@ -367,10 +367,10 @@ pub fn handle(app: &mut App, mut stream: UnixStream, from: Option<u32>, req: Req
         // one: either way an agent is never taken for you. In none of this
         // session's panes, it may be in another session's agent's.
         let peer = crate::platform::peer_pid(&stream);
-        let asker = match who_asks(app, peer, from) {
-            Pane::Agent(name) => Some(Asker::Agent(name)),
-            Pane::Outside if needs_everyone(app, &req) && let Some(pid) = peer => return ask_elsewhere(app, stream, from, req, pid),
-            Pane::Shell | Pane::Outside => None,
+        let asker = match resolve_caller(app, peer, from, &req) {
+            Caller::Known(asker) => asker,
+            Caller::AskElsewhere(pid) => return ask_elsewhere(app, stream, from, req, pid),
+            Caller::Unknown => return reply(&mut stream, &Reply::fail("trix couldn't tell who's asking (no peer pid); try again from your terminal")),
         };
         let r = as_asker(app, from, asker.as_ref(), req);
         return reply(&mut stream, &r);
@@ -412,6 +412,26 @@ fn who_asks(app: &App, peer: Option<u32>, from: Option<u32>) -> Pane {
             Some(name) => Pane::Agent(name),
             None => here,
         },
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Caller {
+    Known(Option<Asker>),
+    AskElsewhere(u32),
+    /// Outside every pane here on a request that must check other sessions,
+    /// with no peer pid from the kernel to ask them about: fail closed.
+    Unknown,
+}
+
+fn resolve_caller(app: &App, peer: Option<u32>, from: Option<u32>, req: &Request) -> Caller {
+    match who_asks(app, peer, from) {
+        Pane::Agent(name) => Caller::Known(Some(Asker::Agent(name))),
+        Pane::Outside if needs_everyone(app, req) => match peer {
+            Some(pid) => Caller::AskElsewhere(pid),
+            None => Caller::Unknown,
+        },
+        Pane::Shell | Pane::Outside => Caller::Known(None),
     }
 }
 
@@ -1535,6 +1555,13 @@ mod tests {
         let r = answer(from_answers([("default".to_string(), None)]));
         assert!(r.code == 1 && r.err.contains("only the user may type into a triage case's pane"), "{}", r.err);
         assert_eq!(answer(from_answers([("default".to_string(), Some(Pane::Shell))])).code, 0, "{}", "a shell pane elsewhere is you");
+        let approve = Request::Case { id: "triage-8".into(), op: crate::case::Op::Approve };
+        let submit = Request::Case { id: "triage-8".into(), op: crate::case::Op::Submit { role: crate::case::Role::Fixer, report: "{}".into() } };
+        for req in [&approve, &submit, &send_to("triage-8")] {
+            assert_eq!(resolve_caller(&app, None, None, req), Caller::Unknown, "missing peer pid must fail closed");
+            assert_eq!(resolve_caller(&app, Some(999_999), None, req), Caller::AskElsewhere(999_999));
+        }
+        assert_eq!(resolve_caller(&app, None, None, &send_to("web")), Caller::Known(None));
         for a in &app.agents {
             a.shutdown();
         }

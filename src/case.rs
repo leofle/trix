@@ -1175,20 +1175,34 @@ pub fn root() -> PathBuf {
     crate::worktree::state_dir().join("cases")
 }
 
-pub fn dir_of(root: &Path, id: &str) -> PathBuf {
-    root.join(id)
+fn check_id(id: &str) -> Result<(), String> {
+    let ok = !id.is_empty()
+        && !id.starts_with('.')
+        && !id.contains('\0')
+        && !id.contains('/')
+        && !id.contains('\\')
+        && matches!(Path::new(id).components().collect::<Vec<_>>().as_slice(), [std::path::Component::Normal(c)] if c.to_str() == Some(id));
+    if ok { Ok(()) } else { Err(format!("bad case id '{id}'")) }
+}
+
+pub fn dir_of(root: &Path, id: &str) -> Result<PathBuf, String> {
+    check_id(id)?;
+    Ok(root.join(id))
 }
 
 pub fn load(root: &Path, id: &str) -> Result<Case, String> {
-    let p = dir_of(root, id).join("case.json");
+    let p = dir_of(root, id)?.join("case.json");
     let b = std::fs::read(&p).map_err(|_| format!("no case named '{id}' (trix case ls)"))?;
     let mut c: Case = serde_json::from_slice(&b).map_err(|e| format!("{}: {e}", p.display()))?;
+    if c.id != id {
+        return Err(format!("{}: case id '{}' doesn't match '{id}'", p.display(), c.id));
+    }
     c.upgrade();
     Ok(c)
 }
 
 pub fn store(root: &Path, c: &Case) -> Result<(), String> {
-    let d = dir_of(root, &c.id);
+    let d = dir_of(root, &c.id)?;
     std::fs::create_dir_all(&d).map_err(|e| format!("{}: {e}", d.display()))?;
     write_atomic(&d.join("case.json"), &serde_json::to_vec_pretty(c).map_err(|e| e.to_string())?)
 }
@@ -1198,15 +1212,15 @@ fn write_atomic(p: &Path, bytes: &[u8]) -> Result<(), String> {
     std::fs::write(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, p)).map_err(|e| format!("{}: {e}", p.display()))
 }
 
-fn report_path(root: &Path, id: &str, role: Role, round: u32) -> PathBuf {
-    dir_of(root, id).join(format!("{}-{round}.json", role.name()))
+fn report_path(root: &Path, id: &str, role: Role, round: u32) -> Result<PathBuf, String> {
+    Ok(dir_of(root, id)?.join(format!("{}-{round}.json", role.name())))
 }
 
 /// Where the report the case waits for goes: the Reviewer's second, its
 /// verify step, has a file of its own.
-fn report_file(root: &Path, c: &Case, role: Role) -> PathBuf {
+fn report_file(root: &Path, c: &Case, role: Role) -> Result<PathBuf, String> {
     if c.review(role).is_some_and(|r| r.verifying) {
-        return dir_of(root, &c.id).join(format!("{}-{}-verify.json", role.name(), c.round));
+        return Ok(dir_of(root, &c.id)?.join(format!("{}-{}-verify.json", role.name(), c.round)));
     }
     report_path(root, &c.id, role, c.round)
 }
@@ -1236,7 +1250,7 @@ pub fn new_id(root: &Path, pr: Option<u64>, issue: Option<u64>) -> Result<String
     };
     for i in 1.. {
         let id = if i == 1 { base.clone() } else { format!("{base}-{i}") };
-        if load(root, &id).is_err() && !dir_of(root, &id).exists() {
+        if load(root, &id).is_err() && !dir_of(root, &id)?.exists() {
             return Ok(id);
         }
     }
@@ -1272,7 +1286,7 @@ pub fn handle(root: &Path, agent: Option<&crate::control::Asker>, id: &str, op: 
                 return Err(format!("only {want} hands in the {}'s report for case {id}, not {who}", role.name()));
             }
             let kept = check_report(&c, role, &report).map_err(|e| format!("{e}\nFix the report and submit it again."))?;
-            write_atomic(&report_file(root, &c, role), kept.as_bytes())?;
+            write_atomic(&report_file(root, &c, role)?, kept.as_bytes())?;
             Ok((format!("{} report taken for case {id}\n", role.name()), None))
         }
         Op::Approve | Op::Abort | Op::Answer { .. } if c.stage.over() => Err(format!("case {id} is already {}", c.stage.label())),
@@ -1939,7 +1953,7 @@ fn work_on(c: &mut Case, root: &Path, env: &mut dyn Env, seen: &[Seen], role: Ro
 }
 
 fn take_report(root: &Path, c: &Case, role: Role) -> Option<String> {
-    std::fs::read_to_string(report_file(root, c, role)).ok()
+    std::fs::read_to_string(report_file(root, c, role).ok()?).ok()
 }
 
 /// A report is in: what it changes.
@@ -1952,7 +1966,9 @@ fn take(c: &mut Case, root: &Path, env: &mut dyn Env, role: Role, text: &str) {
             let missing: Vec<&String> = r.commits.iter().filter(|sha| !head.as_ref().is_ok_and(|h| env.git(&c.repo, &["merge-base", "--is-ancestor", sha, h]).is_ok())).collect();
             if !missing.is_empty() || head.is_err() {
                 let list = missing.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ");
-                let _ = std::fs::remove_file(report_file(root, c, role));
+                if let Ok(p) = report_file(root, c, role) {
+                    let _ = std::fs::remove_file(p);
+                }
                 note(c, env, format!("the builder's commits aren't on origin/{}: {list}", r.branch));
                 gave_work(c, role, env);
                 let _ = env.send(&name, &format!("Your report for case {} names commits that aren't on origin/{} yet: {list}. Push them with git push origin HEAD:{} (never force), then hand in the report again.", c.id, r.branch, r.branch));
@@ -1984,7 +2000,9 @@ fn take(c: &mut Case, root: &Path, env: &mut dyn Env, role: Role, text: &str) {
             let missing: Vec<&String> = r.commits.iter().filter(|sha| !head.as_ref().is_ok_and(|h| env.git(&c.repo, &["merge-base", "--is-ancestor", sha, h]).is_ok())).collect();
             if !missing.is_empty() || head.is_err() {
                 let list = missing.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ");
-                let _ = std::fs::remove_file(report_file(root, c, role));
+                if let Ok(p) = report_file(root, c, role) {
+                    let _ = std::fs::remove_file(p);
+                }
                 let head = c.pr().head.clone();
                 note(c, env, format!("the fixer's commits aren't on origin/{head}: {list}"));
                 gave_work(c, role, env);
@@ -3255,7 +3273,9 @@ fn case_pane(root: &Path, id: &str, repo: &Path) -> Result<(), String> {
     let exe = crate::platform::trix_exe().map_err(|e| e.to_string())?;
     let command = shell_words::join([exe.display().to_string(), "case".into(), "run".into(), id.to_string()]);
     if let Err(e) = control(crate::control::Request::Spawn { kind: "custom".into(), name: Some(id.into()), cwd: repo.to_path_buf(), command: Some(command), prompt: None, worktree: false }) {
-        let _ = std::fs::remove_dir_all(dir_of(root, id));
+        if let Ok(d) = dir_of(root, id) {
+            let _ = std::fs::remove_dir_all(d);
+        }
         return Err(e);
     }
     Ok(())
@@ -4321,7 +4341,7 @@ mod tests {
         // The fixer, still open, can't pass its own work.
         let r = submit_as(&root, &mut c, Some("triage-12-fix"), Role::Gatekeeper, pass);
         assert!(r.err.contains("only triage-12-gate-1 hands in the gatekeeper's report"), "{}", r.err);
-        assert!(!report_path(&root, &c.id, Role::Gatekeeper, 1).exists());
+        assert!(!report_path(&root, &c.id, Role::Gatekeeper, 1).unwrap().exists());
         assert_eq!(submit_as(&root, &mut c, Some("triage-12-gate-1"), Role::Gatekeeper, pass).code, 0);
         // You, from a terminal, may hand one in for it.
         assert_eq!(submit_as(&root, &mut c, None, Role::Gatekeeper, pass).code, 0);
@@ -4965,7 +4985,7 @@ mod tests {
         assert_eq!(env.prompts.len(), spawned, "neither is started twice");
         // The first's check goes where the server now expects it.
         assert_eq!(submit(&root, &mut c, Role::Reviewer, R1_OK).code, 0);
-        assert!(dir_of(&root, "triage-12").join("reviewer-1-verify.json").is_file());
+        assert!(dir_of(&root, "triage-12").unwrap().join("reviewer-1-verify.json").is_file());
         // The second stopped: you're asked about it, and the first goes on meanwhile.
         set_state(&mut env, "triage-12-review-2", "exited");
         step(&mut c, &root, &mut env);
@@ -5096,7 +5116,7 @@ mod tests {
         assert!(submit(&root, &mut c, Role::Reviewer, half).err.contains("proof needs observed"));
         assert!(submit(&root, &mut c, Role::Reviewer, r#"{"findings": [{"id": "F1", "file": "a", "severity": "minor", "summary": "s", "failure": "f"}]}"#).err.contains("must-fix only"));
         // One that got past the server anyway (written by hand) is demoted, unproven.
-        let file = dir_of(&root, &c.id).join("reviewer-1.json");
+        let file = dir_of(&root, &c.id).unwrap().join("reviewer-1.json");
         std::fs::write(&file, format!(r#"{{"findings": [{}, {}]}}"#, r#"{"id": "F1", "file": "src/limit.rs", "line": 40, "summary": "the window never resets", "failure": "refused", "proof": {"test": "limit_resets_after_60s", "observed": "refused at t=61", "expected": "allowed"}}"#, r#"{"id": "F2", "file": "src/api.rs", "line": 5, "summary": "looks racy", "failure": "maybe"}"#)).unwrap();
         step(&mut c, &root, &mut env);
         assert_eq!(c.reviews[0].findings.iter().map(|f| f.id.as_str()).collect::<Vec<_>>(), ["F1"]);
@@ -5135,7 +5155,7 @@ mod tests {
         o.insert("verifying".into(), true.into());
         o.insert("agent".into(), "triage-12-review".into());
         o.insert("findings".into(), serde_json::from_str::<serde_json::Value>(FINDINGS).unwrap()["findings"].clone());
-        std::fs::write(dir_of(&root, "triage-12").join("case.json"), serde_json::to_vec(&v).unwrap()).unwrap();
+        std::fs::write(dir_of(&root, "triage-12").unwrap().join("case.json"), serde_json::to_vec(&v).unwrap()).unwrap();
         let mut c = load(&root, "triage-12").unwrap();
         assert_eq!((c.reviews.len(), c.reviews[0].verifying, c.reviews[0].w.agent.as_deref(), c.reviews[0].findings.len(), c.findings.len()), (1, true, Some("triage-12-review"), 1, 0));
         let mut env = Fake { now: 1_795_000_000, seen: vec![Seen { name: "triage-12-review".into(), state: "working".into(), cost: 0.0 }], ..Fake::default() };
@@ -5145,6 +5165,23 @@ mod tests {
         // Kept as it was: the flattened watch writes the same fields.
         let kept = serde_json::to_value(&c).unwrap();
         assert!(kept.get("agent").is_some() && kept.get("nudged").is_some() && kept.get("verifying").is_none());
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    #[test]
+    fn case_id_must_be_a_single_component_and_match_on_disk() {
+        let (root, mut c) = fixture("safe-id");
+        for bad in ["", ".", "..", ".hidden", "../other", "/tmp/case", "a/b", "a\\b", "a\0b"] {
+            assert!(dir_of(&root, bad).is_err(), "dir_of should reject {bad:?}");
+            assert!(load(&root, bad).is_err(), "load should reject {bad:?}");
+        }
+        // Storing an unsafe id is rejected too.
+        c.id = "../outside".into();
+        assert!(store(&root, &c).is_err());
+        // Loading refuses a case.json whose internal id differs from the directory name.
+        c.id = "triage-99".into();
+        std::fs::write(dir_of(&root, "triage-12").unwrap().join("case.json"), serde_json::to_vec(&c).unwrap()).unwrap();
+        assert!(load(&root, "triage-12").unwrap_err().contains("doesn't match"));
         let _ = std::fs::remove_dir_all(root.parent().unwrap());
     }
 }

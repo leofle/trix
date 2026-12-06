@@ -139,6 +139,8 @@ pub struct Tree {
     #[serde(skip)]
     a: Assessment,
     #[serde(skip)]
+    assess_err: Option<String>,
+    #[serde(skip)]
     age: Option<Duration>,
     /// Ignored files that go with the folder.
     pub ignored: Vec<String>,
@@ -220,6 +222,9 @@ fn state_of(t: &Tree) -> String {
     if t.missing {
         return if t.a.orphans > 0 { format!("folder missing, {} on no branch", s(t.a.orphans as usize, "commit", "commits")) } else { "folder missing".into() };
     }
+    if t.assess_err.is_some() {
+        return "couldn't check".into();
+    }
     if t.uncommitted > 0 {
         return s(t.uncommitted, "uncommitted file", "uncommitted files");
     }
@@ -247,6 +252,9 @@ fn decide(t: &Tree, o: &Opts) -> Plan {
     if t.missing {
         return if t.lock_kind == Some(Lock::Trix) || rm { Plan::DropEntry } else { keep(Some("not locked by trix, so not trix's to drop: `git worktree prune` does".into())) };
     }
+    if let Some(err) = &t.assess_err {
+        return keep(Some(format!("couldn't check what it holds: {err}")));
+    }
     if t.a.keeps().is_some() {
         return keep(None);
     }
@@ -272,8 +280,8 @@ fn tree(main: &Path, e: &Entry, text: &str, seen: &crate::worktree::Seen, caps: 
     let lock_kind = crate::worktree::lock_in(text, &e.path);
     // Before git looks inside: a status could touch the index.
     let age = crate::cleanup::last_used(main, &e.path).map(|t| since(now, t));
-    let a = if missing {
-        match e.branch.as_deref() {
+    let (a, assess_err) = if missing {
+        let a = match e.branch.as_deref() {
             Some(b) => crate::cleanup::assess_branch(main, b, caps).ok().unwrap_or_default(),
             // Its HEAD, in the entry about to go, may be all that holds
             // these commits: once it's gone, gc takes them.
@@ -282,9 +290,13 @@ fn tree(main: &Path, e: &Entry, text: &str, seen: &crate::worktree::Seen, caps: 
                 // Can't tell (a HEAD git no longer has): as if there were.
                 Assessment { detached: true, orphans: orphans.unwrap_or(1), ..Assessment::default() }
             }
-        }
+        };
+        (a, None)
     } else {
-        crate::cleanup::assess_with(&e.path, caps).unwrap_or_default()
+        match crate::cleanup::assess_with(&e.path, caps) {
+            Ok(a) => (a, None),
+            Err(err) => (Assessment::default(), Some(err)),
+        }
     };
     let mut t = Tree {
         name: e.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
@@ -305,6 +317,7 @@ fn tree(main: &Path, e: &Entry, text: &str, seen: &crate::worktree::Seen, caps: 
         plan: Plan::Keep { why: None },
         lock_kind: Some(lock_kind),
         a,
+        assess_err,
         age,
         ignored: Vec::new(),
     };
@@ -990,6 +1003,27 @@ mod tests {
         assert!(t["state"].as_str().unwrap().starts_with("clean, "), "{t}");
         assert!(t["last_used_seconds"].as_u64().is_some());
         assert!(v.get("done").is_none(), "a listing does nothing");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn assessment_error_keeps_the_worktree() {
+        crate::worktree::pretend_nobody();
+        let root = repo("assess-err");
+        let wt = squashed(&root, "broken");
+        // Corrupt the worktree's index so `git status` in `assess_with` fails
+        // while `git worktree list` in `root` still sees the worktree folder.
+        let index = crate::cleanup::admin_dir(&root, &wt).unwrap().join("index");
+        std::fs::write(&index, b"not a git index").unwrap();
+        let (list, code) = run_in(&root, &[], None);
+        assert_eq!(code, DONE, "{list}");
+        assert!(list.contains("couldn't check") && list.contains("kept: couldn't check what it holds:"), "{list}");
+        let (out, code) = run_in(&root, &["prune", "--folders", "--yes"], None);
+        assert_eq!(code, DONE, "{out}");
+        assert!(out.contains("nothing to prune") && wt.exists(), "{out}");
+        let (out, code) = run_in(&root, &["rm", "broken", "--yes"], None);
+        assert_eq!(code, FAILED, "{out}");
+        assert!(out.starts_with("trix: kept broken: couldn't check what it holds:") && wt.exists(), "{out}");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

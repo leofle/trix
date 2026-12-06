@@ -752,7 +752,7 @@ fn window_for(clients: &str, chain: &[u32], own: &OwnTitle) -> Option<String> {
 fn osascript_notify(title: &str, body: &str) {
     // Title and body go in as arguments, never into the script's text.
     let script = "on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv)\nend run";
-    if let Ok(mut c) = quiet(Command::new("osascript").args(["-e", script, title, body])).spawn() {
+    if let Ok(mut c) = quiet(Command::new("osascript").args(["-e", script, "--", title, body])).spawn() {
         let _ = c.wait();
     }
 }

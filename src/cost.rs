@@ -222,6 +222,9 @@ pub fn cost(spend: &Spend, own: &BTreeMap<String, Price>, live: Option<&Live>) -
 /// "$0.0042", "$0.42", "$12.40", "$1234". Under a dollar, at least two
 /// significant digits (up to six decimals), so a small amount isn't "$0.00".
 pub fn usd(x: f64) -> String {
+    if !x.is_finite() {
+        return "$0.00".into();
+    }
     if x >= 100.0 {
         return format!("${}", x.round() as u64);
     }
@@ -231,8 +234,13 @@ pub fn usd(x: f64) -> String {
     let decimals = ((-x.log10()).ceil() as usize + 1).clamp(2, 6);
     let s = format!("{x:.decimals$}");
     // Zeros past the cents say nothing: "$0.020" is "$0.02".
-    let keep = s.trim_end_matches('0').len().max(s.find('.').unwrap() + 3);
-    format!("${}", &s[..keep])
+    match s.find('.') {
+        Some(dot) => {
+            let keep = s.trim_end_matches('0').len().max(dot + 3).min(s.len());
+            format!("${}", &s[..keep])
+        }
+        None => format!("${s}"),
+    }
 }
 
 /// The cost as the screen shows it: a `+` when some tokens had no price.
@@ -371,6 +379,9 @@ mod tests {
         assert_eq!(format!("{} of {}", usd(0.0042), usd(0.02)), "$0.0042 of $0.02");
         assert_eq!(usd(12.4), "$12.40");
         assert_eq!(usd(1234.4), "$1234");
+        assert_eq!(usd(f64::NAN), "$0.00");
+        assert_eq!(usd(f64::INFINITY), "$0.00");
+        assert_eq!(usd(f64::NEG_INFINITY), "$0.00");
         assert_eq!(level(5.0, None, 80), 0);
         assert_eq!(level(7.9, Some(10.0), 80), 0);
         assert_eq!(level(8.0, Some(10.0), 80), 1);

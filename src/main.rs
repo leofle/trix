@@ -1069,7 +1069,11 @@ fn on_session(ev: SessionEvent, app: &mut App, terminal: &mut Terminal<RemoteBac
             }
         }
         SessionEvent::List(mut stream) => {
-            let _ = session::write_frame(&mut stream, session::TEXT, app.listing().as_bytes());
+            let listing = app.listing();
+            let _ = std::thread::Builder::new().name("trix-list".into()).spawn(move || {
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+                let _ = session::write_frame(&mut stream, session::TEXT, listing.as_bytes());
+            });
         }
         SessionEvent::Control { stream, from, req, sandboxed } => control::handle(app, stream, from, req, sandboxed),
         SessionEvent::Asked { stream, from, req, elsewhere } => control::asked(app, stream, from, req, elsewhere),
