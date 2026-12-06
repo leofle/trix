@@ -103,14 +103,14 @@ pub fn subscribe(app: &mut App, mut stream: UnixStream, targets: &[String]) {
     if app.subscribers.is_empty() {
         app.published = app.agents.iter().map(|a| (a.id, published(a))).collect();
     }
-    let Ok(peer) = stream.try_clone() else { return };
+    let Ok(mut peer) = stream.try_clone() else { return };
     let (tx, rx) = std::sync::mpsc::sync_channel::<String>(QUEUE);
     let lost = Arc::new(AtomicBool::new(false));
     let lost_w = lost.clone();
     // No write timeout: a reader that pauses (ctrl+z, a stalled pipe) gets
     // everything once it reads again, and a cut-off frame never. Only a full
     // queue drops it, and then it hears so, after what it was sent.
-    let writer = std::thread::spawn(move || {
+    let writer = match std::thread::Builder::new().name("trix-events".into()).spawn(move || {
         let ack = serde_json::to_vec(&Reply::ok("")).unwrap_or_default();
         if session::write_frame(&mut stream, TEXT, &ack).is_err() {
             return;
@@ -123,7 +123,14 @@ pub fn subscribe(app: &mut App, mut stream: UnixStream, targets: &[String]) {
         if lost_w.load(Ordering::Relaxed) {
             let _ = session::write_frame(&mut stream, TEXT, json!({ "event": "lost", "at": now_ms() }).to_string().as_bytes());
         }
-    });
+    }) {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("trix: couldn't start event writer thread: {e}");
+            crate::control::reply(&mut peer, &Reply { code: 1, err: format!("couldn't start event stream: {e}"), ..Default::default() });
+            return;
+        }
+    };
     for (i, a) in app.agents.iter().enumerate() {
         if only.as_ref().is_none_or(|ids| ids.contains(&a.id)) {
             let _ = tx.try_send(agent_event("present", a, app.agent_number(i), None).to_string());

@@ -1718,8 +1718,11 @@ fn next_round(c: &mut Case, env: &mut dyn Env, mut what: String, open: Vec<Strin
     note(c, env, format!("round {}: back to the fixer", c.round));
     let fixer = c.agent_name(Role::Fixer);
     // Never started (nothing was found, and CI failed): it starts from its
-    // prompt, which lists what's open.
-    if !env.agents().unwrap_or_default().iter().any(|a| a.name == fixer && a.state != "exited") {
+    // prompt, which lists what's open. If listing fails, still try sending so
+    // an IPC hiccup doesn't spawn a duplicate fixer.
+    if let Ok(agents) = env.agents()
+        && !agents.iter().any(|a| a.name == fixer && a.state != "exited")
+    {
         c.w.agent = None;
         return;
     }
@@ -1746,7 +1749,11 @@ pub fn step(c: &mut Case, root: &Path, env: &mut dyn Env) -> bool {
         return false;
     }
     let before = c.clone();
-    let mut seen = env.agents().unwrap_or_default();
+    // An IPC failure must not look like an empty workspace: that would drop
+    // `closing` entries (and their spend) and mark running agents gone.
+    let Ok(mut seen) = env.agents() else {
+        return false;
+    };
     // Close those done with their part, once they've stopped working.
     let mut closed = Vec::new();
     for name in c.closing.clone() {
@@ -2715,15 +2722,21 @@ fn close_all(c: &mut Case, env: &mut dyn Env, clean: bool) {
     let prefix = format!("{}-", c.id);
     let ours: Vec<&Seen> = seen.iter().filter(|a| a.name.starts_with(&prefix)).collect();
     let mut said = Vec::new();
+    let mut closed_ok = Vec::new();
     for a in &ours {
         // With --clean, a kept worktree is an error though the agent closed.
-        if let Err(e) = env.close(&a.name, clean) {
-            said.push(format!("{}: {}", a.name, e.lines().next().unwrap_or_default()));
+        match env.close(&a.name, clean) {
+            Ok(()) => closed_ok.push(a.name.clone()),
+            Err(e) => said.push(format!("{}: {}", a.name, e.lines().next().unwrap_or_default())),
         }
     }
-    let after = env.agents().unwrap_or_default();
+    let after = env.agents().ok();
     for a in ours {
-        if !after.iter().any(|x| x.name == a.name) {
+        let gone = match &after {
+            Some(list) => !list.iter().any(|x| x.name == a.name),
+            None => closed_ok.contains(&a.name),
+        };
+        if gone {
             c.spent_closed += a.cost;
         }
     }
@@ -3481,8 +3494,9 @@ mod tests {
         looks: u32,
         /// `gh pr view --json mergeable` and `/check-runs` calls at the gate.
         gate_looks: u32,
-        /// `trix ls --json` (`agents()`) calls.
+        /// `trix ls --json` (`agents()`) calls, and an optional error to return.
         agent_looks: u32,
+        agents_err: Option<String>,
         /// Agents that fail to start, and every try to start one.
         refuse: Vec<String>,
         tries: Vec<String>,
@@ -3590,6 +3604,9 @@ mod tests {
         }
         fn agents(&mut self) -> Result<Vec<Seen>, String> {
             self.agent_looks += 1;
+            if let Some(e) = &self.agents_err {
+                return Err(e.clone());
+            }
             Ok(self.seen.clone())
         }
         fn answer(&mut self) -> Option<char> {
@@ -5182,6 +5199,20 @@ mod tests {
         c.id = "triage-99".into();
         std::fs::write(dir_of(&root, "triage-12").unwrap().join("case.json"), serde_json::to_vec(&c).unwrap()).unwrap();
         assert!(load(&root, "triage-12").unwrap_err().contains("doesn't match"));
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    #[test]
+    fn step_bails_on_agents_error_without_dropping_closing_or_watches() {
+        let (root, mut c) = fixture("agents-err");
+        c.stage = Stage::Reviewing;
+        c.closing = vec!["triage-12-old".into()];
+        c.reviews[0].w.agent = Some("triage-12-review".into());
+        let mut env = Fake { now: 1_795_000_000, agents_err: Some("ipc down".into()), ..Fake::default() };
+        assert!(!step(&mut c, &root, &mut env), "IPC failure must bail without mutating case");
+        assert_eq!(c.closing, ["triage-12-old"], "closing entry must not be dropped");
+        assert_eq!(c.spent_closed, 0.0);
+        assert_eq!(c.reviews[0].w.agent.as_deref(), Some("triage-12-review"), "active watch must not be cleared");
         let _ = std::fs::remove_dir_all(root.parent().unwrap());
     }
 }

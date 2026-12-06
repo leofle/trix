@@ -272,16 +272,54 @@ fn load_prefs_from(path: &Path) -> Prefs {
     std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
 }
 
-pub fn store_prefs(prefs: &Prefs) -> std::io::Result<()> {
-    // Tests that flip the sidebar leave the developer's own alone.
+fn store_prefs_at(path: &Path, prefs: &Prefs) -> std::io::Result<()> {
+    write_atomic(path, &serde_json::to_vec_pretty(prefs)?)
+}
+
+/// Holds the preferences file lock across threads and sessions until dropped.
+struct PrefsLock(std::fs::File);
+
+impl PrefsLock {
+    fn take(path: &Path) -> std::io::Result<PrefsLock> {
+        use std::os::fd::AsRawFd;
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let lock_path = path.with_extension("lock");
+        let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(lock_path)?;
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(PrefsLock(f))
+    }
+}
+
+impl Drop for PrefsLock {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
+/// Read-modify-write `prefs.json` under an exclusive `flock`, so concurrent
+/// updates across threads (e.g. usage context-window learning) and sessions
+/// never clobber each other. Skips writing when `f` makes no change.
+pub fn update_prefs(f: impl FnOnce(&mut Prefs)) -> std::io::Result<()> {
     if cfg!(test) {
         return Ok(());
     }
-    store_prefs_at(&prefs_path(), prefs)
+    update_prefs_at(&prefs_path(), f)
 }
 
-fn store_prefs_at(path: &Path, prefs: &Prefs) -> std::io::Result<()> {
-    write_atomic(path, &serde_json::to_vec_pretty(prefs)?)
+fn update_prefs_at(path: &Path, f: impl FnOnce(&mut Prefs)) -> std::io::Result<()> {
+    let _lock = PrefsLock::take(path)?;
+    let before = load_prefs_from(path);
+    let mut after = before.clone();
+    f(&mut after);
+    if after == before {
+        return Ok(());
+    }
+    store_prefs_at(path, &after)
 }
 
 #[cfg(test)]
@@ -438,6 +476,38 @@ mod tests {
         assert!(!std::fs::read_to_string(&path).unwrap().contains("context_windows"), "and left out when there are none");
         std::fs::write(&path, "garbage").unwrap();
         assert_eq!(load_prefs_from(&path), Prefs::default());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn concurrent_update_prefs_preserves_all_fields() {
+        let dir = tmp();
+        let path = dir.join("prefs.json");
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let p = path.clone();
+                std::thread::spawn(move || {
+                    for j in 0..5 {
+                        update_prefs_at(&p, |prefs| {
+                            prefs.context_windows.insert(format!("model-{i}-{j}"), 200_000 + i * 10 + j);
+                            if i == 0 {
+                                prefs.sidebar_mini = true;
+                            }
+                            if i == 1 {
+                                prefs.sidebar_compact = true;
+                            }
+                        })
+                        .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let got = load_prefs_from(&path);
+        assert!(got.sidebar_mini && got.sidebar_compact);
+        assert_eq!(got.context_windows.len(), 40, "no concurrent update may be clobbered");
         let _ = std::fs::remove_dir_all(dir);
     }
 

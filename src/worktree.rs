@@ -665,8 +665,8 @@ struct Elsewhere {
     holders: Vec<(String, Option<String>, usize)>,
 }
 
-fn inside(p: &Path, tree: &Path) -> bool {
-    p.starts_with(tree) || p.canonicalize().is_ok_and(|c| c.starts_with(tree))
+fn inside_canon(p: &Path, tree: &Path, canon: &Path) -> bool {
+    p.starts_with(tree) || p.starts_with(canon) || p.canonicalize().is_ok_and(|c| c.starts_with(canon))
 }
 
 fn names(list: &[String]) -> String {
@@ -677,19 +677,20 @@ fn names(list: &[String]) -> String {
 /// line each, naming them. Saved workspaces count for the sessions with no
 /// server, and for a server too old to list its restore offer.
 fn users_from(tree: &Path, me: &str, seen: &Elsewhere) -> Vec<String> {
+    let canon = tree.canonicalize().unwrap_or_else(|_| tree.to_path_buf());
     let mut out = Vec::new();
     let mut served = BTreeSet::new();
-    let saved_in = |s: &str| -> Vec<String> { seen.saved.iter().filter(|(n, _)| n == s).flat_map(|(_, w)| w.agents.iter()).filter(|a| inside(&a.cwd, tree)).map(|a| a.name.clone()).collect() };
+    let saved_in = |s: &str| -> Vec<String> { seen.saved.iter().filter(|(n, _)| n == s).flat_map(|(_, w)| w.agents.iter()).filter(|a| inside_canon(&a.cwd, tree, &canon)).map(|a| a.name.clone()).collect() };
     for (s, answer) in seen.answers.iter().filter(|(s, _)| s != me) {
         match answer {
             Answer::Listed(Some(l)) => {
                 served.insert(s.clone());
-                let live: Vec<String> = l.agents.iter().filter(|(_, at)| at.iter().any(|p| inside(p, tree))).map(|(n, _)| n.clone()).collect();
+                let live: Vec<String> = l.agents.iter().filter(|(_, at)| at.iter().any(|p| inside_canon(p, tree, &canon))).map(|(n, _)| n.clone()).collect();
                 if !live.is_empty() {
                     out.push(format!("{} in session {s}", names(&live)));
                 }
                 let offered: Vec<String> = match &l.pending {
-                    Some(p) => p.iter().filter(|(_, c)| inside(c, tree)).map(|(n, _)| n.clone()).collect(),
+                    Some(p) => p.iter().filter(|(_, c)| inside_canon(c, tree, &canon)).map(|(n, _)| n.clone()).collect(),
                     // An older server: what it would restore is in its file.
                     None => saved_in(s).into_iter().filter(|n| !live.contains(n)).collect(),
                 };
@@ -789,16 +790,16 @@ impl Others {
     /// or a stopped server's holders, name no agent, so they aren't here.
     pub fn agents_in(&self, tree: &Path) -> Vec<Away> {
         let (seen, me) = (&self.0, self.1.as_str());
-        let tree = tree.canonicalize().unwrap_or_else(|_| tree.to_path_buf());
+        let canon = tree.canonicalize().unwrap_or_else(|_| tree.to_path_buf());
         let mut out = Vec::new();
         let mut served = BTreeSet::new();
-        let saved_in = |s: &str| -> Vec<String> { seen.saved.iter().filter(|(n, _)| n == s).flat_map(|(_, w)| w.agents.iter()).filter(|a| inside(&a.cwd, &tree)).map(|a| a.name.clone()).collect() };
+        let saved_in = |s: &str| -> Vec<String> { seen.saved.iter().filter(|(n, _)| n == s).flat_map(|(_, w)| w.agents.iter()).filter(|a| inside_canon(&a.cwd, tree, &canon)).map(|a| a.name.clone()).collect() };
         for (s, answer) in seen.answers.iter().filter(|(s, _)| s != me) {
             let Answer::Listed(Some(l)) = answer else { continue };
             served.insert(s.clone());
-            let live: Vec<String> = l.agents.iter().filter(|(_, at)| at.iter().any(|p| inside(p, &tree))).map(|(n, _)| n.clone()).collect();
+            let live: Vec<String> = l.agents.iter().filter(|(_, at)| at.iter().any(|p| inside_canon(p, tree, &canon))).map(|(n, _)| n.clone()).collect();
             let offered: Vec<String> = match &l.pending {
-                Some(p) => p.iter().filter(|(_, c)| inside(c, &tree)).map(|(n, _)| n.clone()).collect(),
+                Some(p) => p.iter().filter(|(_, c)| inside_canon(c, tree, &canon)).map(|(n, _)| n.clone()).collect(),
                 None => saved_in(s).into_iter().filter(|n| !live.contains(n)).collect(),
             };
             out.extend(live.into_iter().map(|agent| Away { agent, at: format!("session {s}") }));
@@ -1604,6 +1605,24 @@ mod tests {
         assert_eq!(run_setup(&args("false; echo not reached")), 1, "the first failure is the setup's");
         assert!(!marker.exists());
         assert_eq!(run_setup(&["tell".into(), "true".into()]), 2, "malformed");
+    }
+
+    #[test]
+    fn symlinked_tree_finds_users_with_canonical_path() {
+        let dir = temp("symlink-tree");
+        let real = dir.join("real");
+        let link = dir.join("link");
+        std::fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let canon = real.canonicalize().unwrap();
+        let seen = Elsewhere {
+            answers: vec![("other".into(), Answer::Listed(Some(Listing { agents: vec![("web".into(), vec![canon.clone()])], pending: None })))],
+            saved: vec![],
+            holders: vec![],
+        };
+        assert_eq!(users_from(&link, "default", &seen), ["web in session other"]);
+        assert_eq!(users_from(&canon, "default", &seen), ["web in session other"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

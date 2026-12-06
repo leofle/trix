@@ -1679,12 +1679,15 @@ impl App {
     fn on_offer(&mut self, token: u64, found: Vec<crate::offer::Found>) {
         let Some(c) = self.close_check.as_mut().filter(|c| c.token == token) else { return };
         c.found = Some(found);
-        // A button more: the one you'd moved to ("keep") stays where it was.
-        if c.removable()
-            && let Some(Modal::ConfirmClose(_, sel) | Modal::ConfirmCloseMany(_, sel)) = &mut self.modal
-            && *sel == CONFIRM_BUTTONS.len() - 1
-        {
-            *sel = CLOSE_REMOVE_BUTTONS.len() - 1;
+        // A button more: the one you'd moved to ("keep") stays where it was,
+        // and the old 2-button hit rects are stale until the next draw.
+        if c.removable() {
+            self.hits.dialog.clear();
+            if let Some(Modal::ConfirmClose(_, sel) | Modal::ConfirmCloseMany(_, sel)) = &mut self.modal
+                && *sel == CONFIRM_BUTTONS.len() - 1
+            {
+                *sel = CLOSE_REMOVE_BUTTONS.len() - 1;
+            }
         }
         self.dirty = true;
     }
@@ -2262,14 +2265,11 @@ impl App {
     /// the folder (the one chosen, not the worktree made in it), for the
     /// form to propose.
     fn remember_launch(&mut self, kind: Kind, dir: &Path) {
-        let was = state::load_prefs();
-        let mut prefs = was.clone();
-        prefs.last_agent = Some(kind.label().into());
-        prefs.used_dir(dir);
-        if prefs == was {
-            return;
-        }
-        if let Err(e) = state::store_prefs(&prefs) {
+        let res = state::update_prefs(|prefs| {
+            prefs.last_agent = Some(kind.label().into());
+            prefs.used_dir(dir);
+        });
+        if let Err(e) = res {
             self.toast(format!("couldn't remember the agent you started: {e}"), ToastKind::Bad);
         }
     }
@@ -2303,9 +2303,16 @@ impl App {
         self.next_id += 1;
         let size = self.agents[idx].size;
         let number = self.agents[idx].number;
+        let pinned = self.agents[idx].pinned;
+        let family = self.agents[idx].family.clone();
+        let managed_by = self.agents[idx].managed_by.clone();
         match Agent::spawn_in(id, clone_spec(&spec), size, self.tx.clone(), &self.socket, &self.integrations, &self.exe, self.holders) {
             Ok(mut a) => {
                 a.number = number;
+                a.pinned = pinned;
+                a.family = family;
+                a.managed_by = managed_by;
+                crate::usage::merge(&mut self.closed_spend, &self.agents[idx].spend);
                 self.agents[idx].shutdown();
                 self.agents[idx] = a;
                 if let Some(s) = self.selected.iter_mut().find(|s| **s == old_id) {
@@ -3130,11 +3137,11 @@ impl App {
         self.sidebar_mini = size != SidebarSize::Wide;
         self.sidebar_icons = size == SidebarSize::Icons;
         self.sidebar = true;
-        // Load first: change only this, whatever else prefs.json holds.
-        let mut prefs = state::load_prefs();
-        prefs.sidebar_mini = self.sidebar_mini;
-        prefs.sidebar_icons = self.sidebar_icons;
-        if let Err(e) = state::store_prefs(&prefs) {
+        let (mini, icons) = (self.sidebar_mini, self.sidebar_icons);
+        if let Err(e) = state::update_prefs(|prefs| {
+            prefs.sidebar_mini = mini;
+            prefs.sidebar_icons = icons;
+        }) {
             self.toast(format!("couldn't remember the sidebar size: {e}"), ToastKind::Bad);
         }
     }
@@ -3143,9 +3150,9 @@ impl App {
     fn set_sidebar_compact(&mut self, on: bool) {
         self.sidebar_compact = on;
         self.sidebar = true;
-        let mut prefs = state::load_prefs();
-        prefs.sidebar_compact = on;
-        if let Err(e) = state::store_prefs(&prefs) {
+        if let Err(e) = state::update_prefs(|prefs| {
+            prefs.sidebar_compact = on;
+        }) {
             self.toast(format!("couldn't remember that: {e}"), ToastKind::Bad);
         }
     }
@@ -4056,6 +4063,7 @@ impl App {
                             Ok(()) => ("read the diff again".into(), true),
                             Err(e) => (e, false),
                         });
+                        self.hits.review_rows.clear();
                     }
                     KeyCode::Char(c @ ('C' | 'P' | 'O' | 'M' | 'X')) => {
                         let op = match c {
@@ -4100,7 +4108,9 @@ impl App {
                     return;
                 }
                 if let (crate::review::Mode::Browse, Some(i)) = (&r.mode, row) {
-                    r.cursor = i;
+                    if i < r.lines.len() {
+                        r.cursor = i;
+                    }
                 } else if !self.hits.review.is_some_and(|r| inside(&r)) && matches!(r.mode, crate::review::Mode::Browse) {
                     self.modal = None;
                 }
@@ -4229,6 +4239,7 @@ impl App {
                 // diff, a merge moves the base).
                 let _ = r.reload();
                 r.status = Some((text.clone(), ok));
+                self.hits.review_rows.clear();
                 return;
             }
         }
@@ -8289,5 +8300,111 @@ mod tests {
         app.apply_config(crate::config::parse("[theme]\npanes = false\n", Path::new("/")));
         assert!(!app.paints_panes() && !app.integrations.themed, "Grok and OpenCode as they are");
         assert_eq!(crate::theme::claude_theme(app.paints_panes(), &app.theme), None, "and Claude");
+    }
+
+    #[test]
+    fn on_offer_clears_stale_dialog_hits_so_keep_click_does_not_clean() {
+        crate::worktree::pretend_nobody();
+        let (mut app, id, _dir, wt) = closing_in_worktree("offer-stale-hit");
+        app.ask_close(id);
+        app.dialog_hidden.set(false);
+        let keep_rect = Rect::new(20, 10, 8, 1);
+        // Before the offer arrives, 2 buttons are drawn: Button(1) is "keep".
+        app.hits.dialog.push((keep_rect, DialogHit::Button(1)));
+        answer_check(&mut app, &[&wt]);
+        assert_eq!(app.close_buttons(), CLOSE_REMOVE_BUTTONS);
+        assert!(app.hits.dialog.is_empty(), "stale 2-button hits must be cleared");
+        // Clicking the old "keep" rect before redraw must not trigger close_and_clean.
+        app.dialog_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 22,
+            row: 10,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.agents.len(), 1, "agent must not be closed by stale hit");
+        assert!(wt.exists(), "worktree must not be cleaned by stale hit");
+        stop_all(&app);
+    }
+
+    #[test]
+    fn restart_keeps_spend_pinned_family_and_managed_by() {
+        let mut app = test_app();
+        let mut a = crate::agent::test_agent(Kind::Custom);
+        a.name = "worker".into();
+        a.number = 3;
+        a.pinned = true;
+        a.family = Some("worker-fam".into());
+        a.managed_by = Some("alpha dog".into());
+        a.spend = spend_of("claude-opus-5-5", 100_000, 10_000);
+        let old_id = a.id;
+        app.next_id = old_id + 1;
+        app.specs.insert(
+            old_id,
+            Spawn {
+                kind: Kind::Custom,
+                name: "worker".into(),
+                cwd: std::env::temp_dir(),
+                command: Some("exec sleep 60".into()),
+                prompt: None,
+                branch_note: None,
+                resume: None,
+                fork: false,
+                runtime: Default::default(),
+            },
+        );
+        app.agents.push(a);
+        app.restart(0);
+        assert_eq!(app.agents.len(), 1);
+        assert_ne!(app.agents[0].id, old_id);
+        assert_eq!(app.agents[0].number, 3);
+        assert!(app.agents[0].pinned, "pinned invariant preserved across restart");
+        assert_eq!(app.agents[0].family.as_deref(), Some("worker-fam"));
+        assert_eq!(app.agents[0].managed_by.as_deref(), Some("alpha dog"));
+        assert!(!app.closed_spend.is_empty(), "old spend merged into closed_spend");
+        stop_all(&app);
+    }
+
+    #[test]
+    fn review_mouse_ignores_stale_row_hit_after_reload() {
+        let mut app = test_app();
+        let dir = std::env::temp_dir().join(format!("trix-review-stale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+        std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
+
+        let rev = crate::review::Review::open(1, &dir).unwrap();
+        let len = rev.lines.len();
+        assert!(len > 0);
+        app.modal = Some(Modal::Review(Box::new(rev)));
+        app.hits.review = Some(Rect::new(0, 0, 80, 24));
+        app.hits.review_rows.push((Rect::new(0, 5, 80, 1), len + 50));
+        // Stale out-of-bounds hit must be ignored.
+        app.review_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 5,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        });
+        if let Some(Modal::Review(r)) = &app.modal {
+            assert!(r.cursor < r.lines.len(), "cursor must stay within bounds: {} vs {}", r.cursor, r.lines.len());
+        }
+        // Pressing 'r' to reload clears review_rows hits.
+        app.review_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+        assert!(app.hits.review_rows.is_empty(), "reload must clear stale review row hits");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

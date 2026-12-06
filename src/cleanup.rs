@@ -331,12 +331,13 @@ fn log_file() -> PathBuf {
 
 /// Delete a merged branch, after keeping its tip under
 /// `refs/trix/removed/<branch>/<unix time>` (so its commits stay reachable
-/// whatever gc does) and in `removed.log`. `branch -D`: `-d` refuses a
-/// squash-merged branch, and the content check said it's in. What was done.
+/// whatever gc does) and in `removed.log`. Uses `update-ref -d <ref> <sha>`
+/// (compare-and-delete) so a concurrent move since inspection is never deleted.
 pub fn delete_merged(main: &Path, b: &Branch) -> Result<String, String> {
     let State::Merged { .. } = &b.state else { return Err(format!("{} isn't merged", b.name)) };
+    let refname = format!("refs/heads/{}", b.name);
     // It moved since it was looked at: what's there now wasn't judged.
-    let now_at = git(main, &["rev-parse", &format!("refs/heads/{}", b.name)])?;
+    let now_at = git(main, &["rev-parse", &refname])?;
     if now_at != b.sha {
         return Err(format!("{} moved since it was checked", b.name));
     }
@@ -353,7 +354,7 @@ pub fn delete_merged(main: &Path, b: &Branch) -> Result<String, String> {
     if let Err(e) = logged {
         eprintln!("trix: couldn't log the removal of {}: {e}", b.name);
     }
-    git(main, &["branch", "-D", &b.name])?;
+    git(main, &["update-ref", "-d", &refname, &b.sha]).map_err(|e| format!("{} moved or couldn't be deleted: {e}", b.name))?;
     Ok(format!("{} ({why}; `git branch {} {}` brings it back)", b.name, b.name, &b.sha[..b.sha.len().min(12)]))
 }
 
