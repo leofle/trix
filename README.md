@@ -2,6 +2,8 @@
 
 A terminal workspace for coding agents. Run Claude Code, Codex, Grok, OpenCode, Cursor, GitHub Copilot CLI, Muse Code, Gemini CLI, Antigravity CLI, Amp, shells or any CLI agent side by side, and see at a glance which one is working, which one needs you, and which one finished while you were looking elsewhere.
 
+**Website:** [trixapp.ai](https://trixapp.ai)
+
 ![trix demo: starting trix in a project and working with agents side by side](assets/trix.gif)
 
 **Get started:** [Install](#install) · [Quick start](#quick-start) · [Keys](#keys) · [macOS](#macos) · [Supported agents](#supported-agents) · [Codex](#codex)<br>
