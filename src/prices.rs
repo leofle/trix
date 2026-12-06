@@ -97,7 +97,11 @@ fn entry(v: &serde_json::Map<String, Value>, anthropic: bool) -> Option<Tiered> 
         };
         if let Some(i) = RATES.iter().position(|r| *r == name) {
             // Per million, without the float noise per token leaves (1e-7 → 0.1).
-            tiers.entry(tier).or_default()[i] = Some((x * 1e15).round() / 1e9);
+            let rate = (x * 1e15).round() / 1e9;
+            if !rate.is_finite() {
+                return None;
+            }
+            tiers.entry(tier).or_default()[i] = Some(rate);
         }
     }
     let rates = |r: &[Option<f64>; 5], under: Option<&Price>| -> Option<Price> {
@@ -297,5 +301,15 @@ mod tests {
         assert!(!due(Some(&l), "u", 1000 + DAY + 60, Some(&tried)), "not hammering after a failure");
         assert!(due(Some(&l), "u", 1000 + DAY + RETRY, Some(&tried)));
         assert!(due(Some(&l), "v", 1000 + DAY + 60, Some(&tried)), "a new URL is tried at once");
+    }
+
+    #[test]
+    fn overflowing_rates_are_rejected() {
+        let mut v = list();
+        v["overflow-input"] = json!({"litellm_provider": "openai", "input_cost_per_token": 1e300, "output_cost_per_token": 1e-6});
+        v["overflow-cache"] = json!({"litellm_provider": "anthropic", "input_cost_per_token": 1e-6, "output_cost_per_token": 1e-6, "cache_read_input_token_cost": 1e300});
+        let l = parse(v.to_string().as_bytes(), "u", 7).unwrap();
+        assert!(l.get("overflow-input").is_none(), "input overflow rejected");
+        assert!(l.get("overflow-cache").is_none(), "cache overflow rejected");
     }
 }

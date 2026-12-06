@@ -418,7 +418,7 @@ pub fn notify(title: &str, body: &str, urgent: bool) {
         if icon.is_file() {
             cmd.arg("-i").arg(&icon);
         }
-        if let Ok(c) = quiet(cmd.args([title, body])).spawn() {
+        if let Ok(c) = quiet(cmd.args(["--", title, body])).spawn() {
             reap(c);
         }
     }
@@ -429,7 +429,7 @@ pub fn notify(title: &str, body: &str, urgent: bool) {
 fn osascript_notify(title: &str, body: &str) {
     // Title and body go in as arguments, never into the script's text.
     let script = "on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv)\nend run";
-    if let Ok(mut c) = quiet(Command::new("osascript").args(["-e", script, title, body])).spawn() {
+    if let Ok(mut c) = quiet(Command::new("osascript").args(["-e", script, "--", title, body])).spawn() {
         let _ = c.wait();
     }
 }
