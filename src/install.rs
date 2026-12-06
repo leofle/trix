@@ -12,6 +12,7 @@
 //! becomes the agent, with no shell in between.
 
 use std::ffi::{OsStr, OsString};
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -60,6 +61,13 @@ impl Via {
             Via::BrewCask(p) => v(&["brew", "install", "--cask", p]),
             Via::Npm(p) => v(&["npm", "install", "-g", p]),
             Via::Script(url) => vec!["bash".into(), "-c".into(), format!("curl -fsSL {url} | bash")],
+        }
+    }
+
+    fn command_line(self) -> String {
+        match self {
+            Via::Script(url) => format!("curl -fsSL {url} | bash"),
+            _ => self.argv().join(" "),
         }
     }
 }
@@ -123,9 +131,81 @@ fn runnable(p: &Path) -> bool {
     std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
-/// Is `program` missing from trix's own `PATH`, which its panes inherit?
+/// Does `p` look like a mise shim (a symlink to `mise`, or inside `.../mise/shims`)?
+fn is_mise_shim(p: &Path) -> bool {
+    if std::fs::read_link(p).ok().is_some_and(|t| t.file_name() == Some(OsStr::new("mise"))) {
+        return true;
+    }
+    p.parent().is_some_and(|dir| {
+        dir.file_name() == Some(OsStr::new("shims"))
+            && dir.parent().is_some_and(|m| m.file_name() == Some(OsStr::new("mise")))
+    })
+}
+
+/// The `mise` binary to ask about `shim`: `mise` on `path`, or the symlink
+/// target itself if `shim` points straight at it.
+fn mise_for_shim(shim: &Path, path: Option<&OsStr>) -> Option<PathBuf> {
+    if let Some(m) = find("mise", path) {
+        return Some(m);
+    }
+    let target = std::fs::read_link(shim).ok()?;
+    let target = if target.is_relative() { shim.parent()?.join(target) } else { target };
+    (target.file_name() == Some(OsStr::new("mise")) && runnable(&target)).then_some(target)
+}
+
+/// Ask `mise` for the real executable behind `program`, bypassing shims, and
+/// confirm that file actually exists and is runnable.
+fn mise_which(mise: &Path, program: &str, path: Option<&OsStr>) -> Option<PathBuf> {
+    let mut cmd = Command::new(mise);
+    cmd.args(["which", program]);
+    if let Some(p) = path {
+        cmd.env("PATH", p);
+    }
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(&out.stdout);
+    let resolved = PathBuf::from(raw.trim());
+    (!resolved.as_os_str().is_empty() && runnable(&resolved)).then_some(resolved)
+}
+
+/// `<pkg>@<version>` when mise has an active version for `pkg` (e.g. a
+/// half-finished install directory), or bare `pkg` otherwise.
+fn mise_reinstall_spec(mise: &Path, pkg: &str, path: Option<&OsStr>) -> String {
+    let mut cmd = Command::new(mise);
+    cmd.args(["current", pkg]);
+    if let Some(p) = path {
+        cmd.env("PATH", p);
+    }
+    if let Ok(out) = cmd.output()
+        && out.status.success()
+    {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if let Some(ver) = stdout.split_whitespace().next() {
+            return format!("{pkg}@{ver}");
+        }
+    }
+    pkg.to_string()
+}
+
+/// Where `program` would run from on `path`, rejecting a mise shim whose
+/// underlying tool isn't active or has no runnable executable.
+fn usable(program: &str, path: Option<&OsStr>) -> Option<PathBuf> {
+    let bin = find(program, path)?;
+    if is_mise_shim(&bin)
+        && let Some(mise) = mise_for_shim(&bin, path)
+        && mise_which(&mise, program, path).is_none()
+    {
+        return None;
+    }
+    Some(bin)
+}
+
+/// Is `program` missing from trix's own `PATH` (or only a broken mise shim),
+/// which its panes inherit?
 pub fn missing(program: &str) -> bool {
-    find(program, std::env::var_os("PATH").as_deref()).is_none()
+    usable(program, std::env::var_os("PATH").as_deref()).is_none()
 }
 
 /// The pane's command that installs `kind` if it's missing and then runs
@@ -194,17 +274,25 @@ fn parse(args: &[String]) -> Option<(Kind, Option<&str>, &str, &[String])> {
     Some((kind, stdin, program, agent_args))
 }
 
-/// `PATH`, with `~/.local/bin` (where install scripts put agents) last if
-/// it isn't there already.
-fn with_local_bin(path: Option<&OsStr>) -> OsString {
+/// `PATH`, with `extra` (typically `~/.local/bin`, where install scripts put
+/// agents) last if it isn't there already.
+fn with_dir(path: Option<&OsStr>, extra: Option<&Path>) -> OsString {
     let mut dirs: Vec<PathBuf> = path.map(|p| std::env::split_paths(p).collect()).unwrap_or_default();
-    if let Some(home) = std::env::var_os("HOME") {
-        let local = Path::new(&home).join(".local/bin");
-        if !dirs.contains(&local) {
-            dirs.push(local);
+    if let Some(dir) = extra {
+        let dir = dir.to_path_buf();
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
         }
     }
     std::env::join_paths(dirs).unwrap_or_else(|_| path.map(OsStr::to_os_string).unwrap_or_default())
+}
+
+/// `PATH`, with `~/.local/bin` (where install scripts put agents) last if
+/// it isn't there already.
+#[cfg(test)]
+fn with_local_bin(path: Option<&OsStr>) -> OsString {
+    let local = std::env::var_os("HOME").map(|h| Path::new(&h).join(".local/bin"));
+    with_dir(path, local.as_deref())
 }
 
 /// Hold this while installing `kind`, so two panes starting the same agent
@@ -221,6 +309,125 @@ fn lock(kind: Kind) -> Option<std::fs::File> {
     Some(f)
 }
 
+/// How to launch `program` once it is verified to be installed and runnable.
+#[derive(Debug, PartialEq, Eq)]
+enum Launch {
+    /// Run this executable directly (with `arg0 = program`).
+    Bin(PathBuf),
+    /// Run through `mise x <pkg> -- <program>` (mise shims aren't on `PATH`).
+    Mise { mise: PathBuf, pkg: &'static str },
+}
+
+/// Ensure `program` is installed and resolves to a runnable executable,
+/// installing it (and recovering once from a half-finished mise install) if
+/// needed. Writes pane-facing status to `out` and errors to `err`.
+fn prepare(
+    kind: Kind,
+    program: &str,
+    path: Option<&OsStr>,
+    local_bin: Option<&Path>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<(Launch, OsString), i32> {
+    let launch_path = with_dir(path, local_bin);
+    if let Some(bin) = usable(program, Some(&launch_path)) {
+        return Ok((Launch::Bin(bin), launch_path));
+    }
+
+    let Some(via) = pick(kind, path) else {
+        let _ = writeln!(err, "trix: {program} isn't installed, and nothing on your PATH can install it (it needs {}).", needs(kind));
+        return Err(127);
+    };
+    let argv = via.argv();
+    let _ = writeln!(out, "\x1b[1mtrix:\x1b[0m {program} isn't installed yet. Installing it with {}:\n  {}\n", via.label(), via.command_line());
+    let _ = out.flush();
+
+    let installer = find(&argv[0], path).unwrap_or_else(|| PathBuf::from(&argv[0]));
+    // Homebrew 7 asks before it installs (or upgrades a dependency), and
+    // a question in a pane that reads as "installing" waits unseen. The
+    // variable, not `--yes`: older Homebrew has no such flag.
+    let mut cmd = Command::new(&installer);
+    cmd.args(&argv[1..]).env("HOMEBREW_NO_ASK", "1");
+    if let Some(p) = path {
+        cmd.env("PATH", p);
+    }
+    match cmd.status() {
+        Ok(s) if s.success() => {}
+        Ok(s) => {
+            let _ = writeln!(err, "\ntrix: installing {program} failed ({s}). Press Enter to try again, or install it yourself and then press Enter.");
+            return Err(s.code().unwrap_or(1));
+        }
+        Err(e) => {
+            let _ = writeln!(err, "\ntrix: couldn't run {}: {e}", argv[0]);
+            return Err(127);
+        }
+    }
+
+    let launch = match via {
+        Via::Mise(pkg) => {
+            let mise = find("mise", path).unwrap_or_else(|| PathBuf::from("mise"));
+            let mut resolved = mise_which(&mise, program, Some(&launch_path));
+            if resolved.is_none() {
+                // An earlier interrupted install can leave an empty version
+                // directory that `mise use -g` treats as already installed.
+                // Force-reinstall that version once before giving up.
+                let spec = mise_reinstall_spec(&mise, pkg, Some(&launch_path));
+                let _ = writeln!(
+                    out,
+                    "\n\x1b[1mtrix:\x1b[0m {program} looks incomplete (mise found no runnable {program}). Reinstalling it:\n  mise install --force {spec}\n"
+                );
+                let _ = out.flush();
+                let mut fix = Command::new(&mise);
+                fix.args(["install", "--force", &spec]);
+                if let Some(p) = path {
+                    fix.env("PATH", p);
+                }
+                match fix.status() {
+                    Ok(s) if s.success() => {
+                        resolved = mise_which(&mise, program, Some(&launch_path));
+                    }
+                    Ok(s) => {
+                        let _ = writeln!(err, "\ntrix: reinstalling {program} failed ({s}). Fix it with:\n  mise install --force {spec}\nthen press Enter to try again.");
+                        return Err(s.code().unwrap_or(1));
+                    }
+                    Err(e) => {
+                        let _ = writeln!(err, "\ntrix: couldn't run mise: {e}");
+                        return Err(127);
+                    }
+                }
+                if resolved.is_none() {
+                    let _ = writeln!(
+                        err,
+                        "\ntrix: {program} still has no runnable executable after reinstalling with mise. Fix it with:\n  mise install --force {spec}\nor install {program} another way, then press Enter to try again."
+                    );
+                    return Err(127);
+                }
+            }
+            if let Some(bin) = find(program, Some(&launch_path)) {
+                Launch::Bin(bin)
+            } else {
+                Launch::Mise { mise, pkg }
+            }
+        }
+        _ => {
+            let Some(bin) = usable(program, Some(&launch_path)) else {
+                let _ = writeln!(
+                    err,
+                    "\ntrix: {} finished, but no runnable {program} was found on PATH. Add its folder to PATH or reinstall it with:\n  {}\nThen restart trix or press Enter to try again.",
+                    via.label(),
+                    via.command_line()
+                );
+                return Err(127);
+            };
+            Launch::Bin(bin)
+        }
+    };
+
+    let _ = writeln!(out, "\n\x1b[1mtrix:\x1b[0m {program} is installed. Starting it…\n");
+    let _ = out.flush();
+    Ok((launch, launch_path))
+}
+
 /// `trix install <kind> [--stdin <text>] -- <command> [args…]`, run as a
 /// pane's command. Returns the exit code; on success it never returns: it
 /// becomes the agent.
@@ -232,55 +439,37 @@ pub fn run(args: &[String]) -> i32 {
     let Some((kind, stdin, program, agent_args)) = parse(args) else { return usage() };
 
     let path = std::env::var_os("PATH");
+    let local_bin = std::env::var_os("HOME").map(|h| Path::new(&h).join(".local/bin"));
     let held = lock(kind);
-    let mut used = None;
-    if find(program, path.as_deref()).is_none() {
-        let Some(via) = pick(kind, path.as_deref()) else {
-            eprintln!("trix: {program} isn't installed, and nothing on your PATH can install it (it needs {}).", needs(kind));
-            return 127;
-        };
-        let argv = via.argv();
-        println!("\x1b[1mtrix:\x1b[0m {program} isn't installed yet. Installing it with {}:\n  {}\n", via.label(), argv.join(" "));
-        // Homebrew 7 asks before it installs (or upgrades a dependency), and
-        // a question in a pane that reads as "installing" waits unseen. The
-        // variable, not `--yes`: older Homebrew has no such flag.
-        match Command::new(&argv[0]).args(&argv[1..]).env("HOMEBREW_NO_ASK", "1").status() {
-            Ok(s) if s.success() => println!("\n\x1b[1mtrix:\x1b[0m {program} is installed. Starting it…\n"),
-            Ok(s) => {
-                eprintln!("\ntrix: installing {program} failed ({s}). Press Enter to try again, or install it yourself and then press Enter.");
-                return s.code().unwrap_or(1);
-            }
-            Err(e) => {
-                eprintln!("\ntrix: couldn't run {}: {e}", argv[0]);
-                return 127;
-            }
-        }
-        used = Some(via);
-    }
+    let mut stdout = std::io::stdout();
+    let mut stderr = std::io::stderr();
+    let (launch, launch_path) = match prepare(kind, program, path.as_deref(), local_bin.as_deref(), &mut stdout, &mut stderr) {
+        Ok(ready) => ready,
+        Err(code) => return code,
+    };
     drop(held);
     // The pane stops holding at "installing" and starts watching the agent.
     crate::hooks::tell("trix", "Installed");
 
-    let path = with_local_bin(path.as_deref());
-    let mut cmd = if let Some(bin) = find(program, Some(&path)) {
-        let mut c = Command::new(bin);
-        c.arg0(program).args(agent_args);
-        c
-    } else if let Some(Via::Mise(pkg)) = used {
-        // mise installed it, but its shims aren't on this PATH: run it
-        // through mise, as Omarchy's wrappers do.
-        let mut c = Command::new("mise");
-        c.args(["x", pkg, "--", program]).args(agent_args);
-        c
-    } else {
-        eprintln!("trix: {program} was installed, but it isn't on your PATH. Add its folder to PATH, restart trix, and press Enter here.");
-        return 127;
+    let mut cmd = match launch {
+        Launch::Bin(bin) => {
+            let mut c = Command::new(bin);
+            c.arg0(program).args(agent_args);
+            c
+        }
+        Launch::Mise { mise, pkg } => {
+            // mise installed it, but its shims aren't on this PATH: run it
+            // through mise, as Omarchy's wrappers do.
+            let mut c = Command::new(mise);
+            c.args(["x", pkg, "--", program]).args(agent_args);
+            c
+        }
     };
     // The installer above had the terminal: only the agent reads the text.
     if let Some(text) = stdin {
         feed(&mut cmd, program, text);
     }
-    let err = cmd.env("PATH", &path).exec();
+    let err = cmd.env("PATH", &launch_path).exec();
     eprintln!("trix: couldn't start {program}: {err}");
     126
 }
@@ -441,5 +630,301 @@ mod tests {
         assert_eq!(std::env::split_paths(&p).collect::<Vec<_>>(), [PathBuf::from("/usr/bin"), local.clone()]);
         let again = with_local_bin(Some(&p));
         assert_eq!(again, p);
+    }
+
+    /// Write an executable script in a child shell so this test process never
+    /// holds a write descriptor that a parallel test's fork could inherit
+    /// (which would fail `exec` with `ETXTBSY`).
+    fn write_script(path: &Path, body: &str) {
+        let status = Command::new("/bin/sh")
+            .args(["-c", "printf '%s' \"$1\" > \"$0\" && chmod 755 \"$0\""])
+            .arg(path)
+            .arg(body)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    /// Fresh temp directory for one install test.
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("trix-install-test-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn mise_install_verifies_executable_before_starting() {
+        let dir = scratch("mise-ok");
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let real = dir.join("real-opencode");
+        write_script(&real, "#!/bin/sh\nexit 0\n");
+        let log = dir.join("mise.log");
+        let mise = bin.join("mise");
+        write_script(
+            &mise,
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncase \"$1\" in\n  use) exit 0 ;;\n  which) printf '%s\\n' '{}' ; exit 0 ;;\nesac\nexit 1\n",
+                log.display(),
+                real.display(),
+            ),
+        );
+
+        let path = bin.clone().into_os_string();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let (launch, _) = prepare(Kind::OpenCode, "opencode", Some(&path), None, &mut out, &mut err).unwrap();
+        assert_eq!(launch, Launch::Mise { mise, pkg: "opencode" });
+        let stdout = String::from_utf8(out).unwrap();
+        let stderr = String::from_utf8(err).unwrap();
+        assert!(stdout.contains("opencode is installed. Starting it…"), "stdout: {stdout}");
+        assert!(stderr.is_empty(), "stderr: {stderr}");
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "use -g opencode\nwhich opencode\n");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn mise_recovers_from_half_finished_install_once() {
+        let dir = scratch("mise-recover");
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let real = dir.join("real-opencode");
+        write_script(&real, "#!/bin/sh\nexit 0\n");
+        let fixed = dir.join("fixed");
+        let log = dir.join("mise.log");
+        let mise = bin.join("mise");
+        write_script(
+            &mise,
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{0}'\ncase \"$1\" in\n  use) exit 0 ;;\n  current) printf '2.4.5\\n' ; exit 0 ;;\n  which)\n    if [ -f '{1}' ]; then\n      printf '%s\\n' '{2}'\n      exit 0\n    fi\n    exit 1\n    ;;\n  install)\n    : > '{1}'\n    exit 0\n    ;;\nesac\nexit 1\n",
+                log.display(),
+                fixed.display(),
+                real.display(),
+            ),
+        );
+
+        let path = bin.clone().into_os_string();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let (launch, _) = prepare(Kind::OpenCode, "opencode", Some(&path), None, &mut out, &mut err).unwrap();
+        assert_eq!(launch, Launch::Mise { mise, pkg: "opencode" });
+        let stdout = String::from_utf8(out).unwrap();
+        let stderr = String::from_utf8(err).unwrap();
+        assert!(stdout.contains("mise install --force opencode@2.4.5"), "stdout: {stdout}");
+        assert!(stdout.contains("opencode is installed. Starting it…"), "stdout: {stdout}");
+        assert!(stderr.is_empty(), "stderr: {stderr}");
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            "use -g opencode\nwhich opencode\ncurrent opencode\ninstall --force opencode@2.4.5\nwhich opencode\n"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn mise_gives_up_after_one_force_reinstall_if_still_missing() {
+        let dir = scratch("mise-still-broken");
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let log = dir.join("mise.log");
+        let mise = bin.join("mise");
+        // `which` returns a file without execute permissions — not runnable.
+        let non_exec = dir.join("non-exec-opencode");
+        std::fs::write(&non_exec, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_script(
+            &mise,
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{0}'\ncase \"$1\" in\n  use) exit 0 ;;\n  current) printf '2.4.5\\n' ; exit 0 ;;\n  install) exit 0 ;;\n  which) printf '%s\\n' '{1}' ; exit 0 ;;\nesac\nexit 1\n",
+                log.display(),
+                non_exec.display(),
+            ),
+        );
+
+        let path = bin.clone().into_os_string();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let res = prepare(Kind::OpenCode, "opencode", Some(&path), None, &mut out, &mut err);
+        assert_eq!(res, Err(127));
+        let stdout = String::from_utf8(out).unwrap();
+        let stderr = String::from_utf8(err).unwrap();
+        assert!(!stdout.contains("is installed. Starting it…"), "must not claim success: {stdout}");
+        assert!(stderr.contains("mise install --force opencode@2.4.5"), "stderr: {stderr}");
+        // Only one force-reinstall attempt.
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            "use -g opencode\nwhich opencode\ncurrent opencode\ninstall --force opencode@2.4.5\nwhich opencode\n"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn mise_reinstall_failure_reports_fix_command() {
+        let dir = scratch("mise-reinstall-fail");
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let log = dir.join("mise.log");
+        let mise = bin.join("mise");
+        write_script(
+            &mise,
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncase \"$1\" in\n  use) exit 0 ;;\n  current) printf '0.174.0\\n' ; exit 0 ;;\n  which) exit 1 ;;\n  install) exit 1 ;;\nesac\nexit 1\n",
+                log.display(),
+            ),
+        );
+
+        let path = bin.clone().into_os_string();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let res = prepare(Kind::Codex, "codex", Some(&path), None, &mut out, &mut err);
+        assert_eq!(res, Err(1));
+        let stdout = String::from_utf8(out).unwrap();
+        let stderr = String::from_utf8(err).unwrap();
+        assert!(!stdout.contains("is installed. Starting it…"), "must not claim success: {stdout}");
+        assert!(stderr.contains("mise install --force codex@0.174.0"), "stderr: {stderr}");
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            "use -g codex\nwhich codex\ncurrent codex\ninstall --force codex@0.174.0\n"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn mise_recovery_works_for_scoped_npm_packages_and_missing_current() {
+        // Scoped npm package with active version (Grok).
+        let dir = scratch("mise-npm-scoped");
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let real = dir.join("real-grok");
+        write_script(&real, "#!/bin/sh\nexit 0\n");
+        let fixed = dir.join("fixed");
+        let log = dir.join("mise.log");
+        let mise = bin.join("mise");
+        write_script(
+            &mise,
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{0}'\ncase \"$1\" in\n  use) exit 0 ;;\n  current) printf '1.0.104\\n' ; exit 0 ;;\n  which)\n    if [ -f '{1}' ]; then\n      printf '%s\\n' '{2}'\n      exit 0\n    fi\n    exit 1\n    ;;\n  install)\n    : > '{1}'\n    exit 0\n    ;;\nesac\nexit 1\n",
+                log.display(),
+                fixed.display(),
+                real.display(),
+            ),
+        );
+        let path = bin.clone().into_os_string();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let (launch, _) = prepare(Kind::Grok, "grok", Some(&path), None, &mut out, &mut err).unwrap();
+        assert_eq!(launch, Launch::Mise { mise, pkg: "npm:@xai-official/grok" });
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            "use -g npm:@xai-official/grok\nwhich grok\ncurrent npm:@xai-official/grok\ninstall --force npm:@xai-official/grok@1.0.104\nwhich grok\n"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+
+        // When `mise current` prints nothing, fall back to bare package name (Gemini).
+        let dir = scratch("mise-npm-no-current");
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let real = dir.join("real-gemini");
+        write_script(&real, "#!/bin/sh\nexit 0\n");
+        let fixed = dir.join("fixed");
+        let log = dir.join("mise.log");
+        let mise = bin.join("mise");
+        write_script(
+            &mise,
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{0}'\ncase \"$1\" in\n  use) exit 0 ;;\n  current) exit 0 ;;\n  which)\n    if [ -f '{1}' ]; then\n      printf '%s\\n' '{2}'\n      exit 0\n    fi\n    exit 1\n    ;;\n  install)\n    : > '{1}'\n    exit 0\n    ;;\nesac\nexit 1\n",
+                log.display(),
+                fixed.display(),
+                real.display(),
+            ),
+        );
+        let path = bin.clone().into_os_string();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let (launch, _) = prepare(Kind::Gemini, "gemini", Some(&path), None, &mut out, &mut err).unwrap();
+        assert_eq!(launch, Launch::Mise { mise, pkg: "npm:@google/gemini-cli" });
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            "use -g npm:@google/gemini-cli\nwhich gemini\ncurrent npm:@google/gemini-cli\ninstall --force npm:@google/gemini-cli\nwhich gemini\n"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn broken_mise_shim_counts_as_missing_and_recovers() {
+        let dir = scratch("mise-broken-shim");
+        let bin = dir.join("bin");
+        let shims = dir.join("mise/shims");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&shims).unwrap();
+        let real = dir.join("real-gemini");
+        write_script(&real, "#!/bin/sh\nexit 0\n");
+        let active = dir.join("active");
+        let log = dir.join("mise.log");
+        let mise = bin.join("mise");
+        write_script(
+            &mise,
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{0}'\ncase \"$1\" in\n  use)\n    : > '{1}'\n    exit 0\n    ;;\n  which)\n    if [ -f '{1}' ]; then\n      printf '%s\\n' '{2}'\n      exit 0\n    fi\n    exit 1\n    ;;\nesac\nexit 1\n",
+                log.display(),
+                active.display(),
+                real.display(),
+            ),
+        );
+        let shim = shims.join("gemini");
+        std::os::unix::fs::symlink(&mise, &shim).unwrap();
+
+        let path = std::env::join_paths([&shims, &bin]).unwrap();
+        // Inactive/broken shim must look missing so trix installs/activates it.
+        assert_eq!(usable("gemini", Some(&path)), None);
+
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let (launch, _) = prepare(Kind::Gemini, "gemini", Some(&path), None, &mut out, &mut err).unwrap();
+        assert_eq!(launch, Launch::Bin(shim.clone()));
+        assert!(String::from_utf8(out).unwrap().contains("gemini is installed. Starting it…"));
+        assert!(err.is_empty());
+
+        // Now that the shim resolves, `usable` accepts it and `prepare` skips installing.
+        assert_eq!(usable("gemini", Some(&path)), Some(shim.clone()));
+        let (mut out2, mut err2) = (Vec::new(), Vec::new());
+        let (launch2, _) = prepare(Kind::Gemini, "gemini", Some(&path), None, &mut out2, &mut err2).unwrap();
+        assert_eq!(launch2, Launch::Bin(shim));
+        assert!(out2.is_empty());
+        assert!(err2.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn non_mise_install_verifies_binary_before_claiming_installed() {
+        // Brew exits 0 without producing `opencode` on PATH.
+        let dir = scratch("brew-missing-after");
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        write_script(&bin.join("brew"), "#!/bin/sh\nexit 0\n");
+
+        let path = bin.clone().into_os_string();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let res = prepare(Kind::OpenCode, "opencode", Some(&path), None, &mut out, &mut err);
+        assert_eq!(res, Err(127));
+        let stdout = String::from_utf8(out).unwrap();
+        let stderr = String::from_utf8(err).unwrap();
+        assert!(!stdout.contains("is installed. Starting it…"), "must not claim success: {stdout}");
+        assert!(stderr.contains("brew install opencode"), "stderr: {stderr}");
+        let _ = std::fs::remove_dir_all(dir);
+
+        // Brew exits 0 and puts a runnable `opencode` in `local_bin`.
+        let dir = scratch("brew-ok");
+        let bin = dir.join("bin");
+        let local = dir.join("local");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&local).unwrap();
+        let installed = local.join("opencode");
+        write_script(
+            &bin.join("brew"),
+            &format!("#!/bin/sh\nprintf '#!/bin/sh\\n' > '{0}' && PATH=/usr/bin:/bin chmod 755 '{0}'\n", installed.display()),
+        );
+
+        let path = bin.clone().into_os_string();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let (launch, launch_path) = prepare(Kind::OpenCode, "opencode", Some(&path), Some(&local), &mut out, &mut err).unwrap();
+        assert_eq!(launch, Launch::Bin(installed));
+        assert!(std::env::split_paths(&launch_path).any(|d| d == local));
+        assert!(String::from_utf8(out).unwrap().contains("opencode is installed. Starting it…"));
+        assert!(err.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
