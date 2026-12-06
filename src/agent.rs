@@ -256,6 +256,8 @@ impl Meta {
 
 pub struct Agent {
     pub id: u32,
+    /// Bound number (`alt+1..9` and `trix ls`), kept across reorders.
+    pub number: usize,
     pub name: String,
     pub kind: Kind,
     pub cwd: PathBuf,
@@ -309,6 +311,10 @@ pub struct Agent {
     /// Last Esc/Enter the human pressed while this agent was blocked.
     pub dismissed_at: Option<Instant>,
     last_resize: Instant,
+    /// Last resize while `State::Blocked`: holds a screen-detected prompt
+    /// across the redraw (and in tiny panes where it wraps) until the screen
+    /// settles with the prompt back or the human answers.
+    blocked_resize: Option<Instant>,
     pub activity: String,
     pub last_prompt: Option<String>,
     /// The conversation this agent is in, as its hooks last reported it.
@@ -452,9 +458,11 @@ pub struct Meta {
     pub session: Option<String>,
     #[serde(default)]
     pub session_named_by_trix: bool,
-    /// Its place in the list, and whether it had the focus.
+    /// Its place in the list, bound number, and whether it had the focus.
     #[serde(default)]
     pub pos: usize,
+    #[serde(default)]
+    pub number: usize,
     #[serde(default)]
     pub focused: bool,
     #[serde(default)]
@@ -1055,6 +1063,7 @@ impl Agent {
             session: self.session.clone(),
             session_named_by_trix: self.session_named_by_trix,
             pos,
+            number: self.number,
             focused,
             pinned: self.pinned,
             parked,
@@ -1091,6 +1100,7 @@ impl Agent {
         spark.extend(std::iter::repeat_n(0, SPARK_LEN));
         Agent {
             id: p.id,
+            number: 0,
             name: p.name,
             kind: p.kind,
             cwd: p.cwd,
@@ -1118,6 +1128,7 @@ impl Agent {
             reported: false,
             dismissed_at: None,
             last_resize: now,
+            blocked_resize: None,
             activity: "launching".into(),
             last_prompt: None,
             session_named_by_trix: false,
@@ -1170,6 +1181,7 @@ impl Agent {
         const GAP: Duration = Duration::from_millis(30);
         let now = Instant::now();
         self.last_input = now;
+        self.blocked_resize = None;
         self.away = false;
         self.note_asked();
         let start = now.max(self.submit_free + GAP);
@@ -1189,6 +1201,7 @@ impl Agent {
 
     pub fn user_input(&mut self, bytes: Vec<u8>) {
         self.last_input = Instant::now();
+        self.blocked_resize = None;
         self.away = false;
         self.note_asked();
         self.write(bytes);
@@ -1200,7 +1213,11 @@ impl Agent {
             return;
         }
         self.size = (cols, lines);
-        self.last_resize = Instant::now();
+        let now = Instant::now();
+        self.last_resize = now;
+        if self.state == State::Blocked {
+            self.blocked_resize = Some(now);
+        }
         self.io.resize((cols, lines));
         self.term.lock().resize(TermSize { cols: cols as usize, lines: lines as usize });
     }
@@ -1252,6 +1269,7 @@ impl Agent {
         }
         if s != State::Blocked {
             self.blocked_tool = None;
+            self.blocked_resize = None;
         }
         match s {
             State::Working => {
@@ -1648,10 +1666,22 @@ impl Agent {
             };
             return self.set_state(State::Blocked, focused);
         }
+        // Once a resize has settled and the prompt is back on screen, normal
+        // disappearance detection takes over again.
+        if let Some(t) = self.blocked_resize
+            && now.duration_since(t) >= Duration::from_secs(2)
+            && quiet >= Duration::from_millis(500)
+            && if self.kind == Kind::Antigravity && self.hooked { self.screen_kind_prompt() } else { self.screen_question() }
+        {
+            self.blocked_resize = None;
+        }
+        let resize_hold = self.blocked_resize.is_some();
+        let resizing = self.blocked_resize.is_some_and(|t| now.duration_since(t) < Duration::from_secs(2));
+
         // Antigravity runs no hook for a tool you decline (1.5.9): the turn
         // ends there, its prompt gone and the screen still. One you allow
         // runs on, with its spinner and then its `PostToolUse`.
-        if self.kind == Kind::Antigravity && self.hooked && self.state == State::Blocked && self.pending_tool.is_some() && quiet > Duration::from_secs(2) && !self.screen_kind_prompt() {
+        if self.kind == Kind::Antigravity && self.hooked && self.state == State::Blocked && self.pending_tool.is_some() && quiet > Duration::from_secs(2) && !resize_hold && !self.screen_kind_prompt() {
             self.pending_tool = None;
             self.activity = "declined".into();
             return self.set_state(State::Idle, focused);
@@ -1659,7 +1689,7 @@ impl Agent {
         if self.kind.prompts_only_on_screen() {
             // The agent's prose ("would you like to…") can stay on screen
             // after the prompt goes: only its own prompt wording keeps it.
-            if self.hooked && self.state == State::Blocked && quiet > Duration::from_secs(2) && !self.screen_kind_prompt() {
+            if self.hooked && self.state == State::Blocked && quiet > Duration::from_secs(2) && !resize_hold && !self.screen_kind_prompt() {
                 self.activity = "working".into();
                 return self.set_state(State::Working, focused);
             }
@@ -1698,7 +1728,7 @@ impl Agent {
                 return self.set_state(State::Idle, focused);
             }
             // OpenCode reports the answer, and redraws while it waits.
-            if self.state == State::Blocked && busy && self.kind != Kind::OpenCode && !self.screen_question() {
+            if self.state == State::Blocked && busy && self.kind != Kind::OpenCode && !resizing && !self.screen_question() {
                 return self.set_state(State::Working, focused);
             }
             // Denied / cancelled a prompt: no PostToolUse or Stop follows, and
@@ -1708,6 +1738,7 @@ impl Agent {
             if self.state == State::Blocked
                 && self.dismissed_at.is_some_and(|t| t > self.state_since && t.elapsed() > Duration::from_secs(2))
                 && quiet > Duration::from_secs(2)
+                && !resize_hold
                 && !self.screen_question()
             {
                 self.activity = "dismissed".into();
@@ -1734,13 +1765,13 @@ impl Agent {
                     }
                 }
             }
-            State::Blocked if busy && !self.screen_question() => {
+            State::Blocked if busy && !resizing && !self.screen_question() => {
                 self.activity = "working".into();
                 self.set_state(State::Working, focused)
             }
             // Unhooked agents only become blocked from what the screen shows,
             // so once the prompt is gone and output settles, they're not.
-            State::Blocked if quiet > Duration::from_secs(2) && !self.screen_question() => {
+            State::Blocked if quiet > Duration::from_secs(2) && !resize_hold && !self.screen_question() => {
                 self.activity = "idle".into();
                 self.set_state(State::Idle, focused)
             }
@@ -4664,6 +4695,59 @@ mod tests {
         a.last_output = ago(Duration::from_secs(3));
         a.heuristics(false);
         assert_eq!((a.state, a.activity.as_str()), (State::Idle, "interrupted"));
+        a.shutdown();
+    }
+
+    #[test]
+    fn resize_does_not_drop_screen_detected_needs_you() {
+        let mut a = test_agent(Kind::Gemini);
+        show(&a, "Do you trust the files in this folder?\n\n● 1. Trust folder (demo)\n  2. Trust parent folder (work)\n  3. Don't trust\n");
+        a.on_output();
+        a.created = ago(Duration::from_secs(2));
+        a.last_output = ago(Duration::from_secs(1));
+        a.heuristics(false);
+        assert_eq!((a.state, a.activity.as_str()), (State::Blocked, "waiting for an answer"));
+
+        // Sitting quiet for a while, then resized: the redraw briefly clears or
+        // wraps the dialog while `last_output` is still old.
+        a.last_output = ago(Duration::from_secs(10));
+        a.resize(40, 12);
+        show(&a, "\x1b[2J\x1b[H");
+        assert_eq!(a.heuristics(false), None);
+        assert_eq!(a.state, State::Blocked, "immediate post-resize redraw must not drop needs-you");
+
+        // Slow redraw chunks while resizing must not flip it to working either.
+        a.burst.extend(std::iter::repeat_n(Instant::now(), 8));
+        a.last_output = Instant::now();
+        assert_eq!(a.heuristics(false), None);
+        assert_eq!(a.state, State::Blocked, "redraw burst must not drop needs-you");
+
+        // Even after settling in a tiny pane where the dialog wraps and stops
+        // matching, no input was sent so it stays blocked.
+        a.burst.clear();
+        a.blocked_resize = Some(ago(Duration::from_secs(5)));
+        a.last_output = ago(Duration::from_secs(4));
+        assert_eq!(a.heuristics(false), None);
+        assert_eq!(a.state, State::Blocked, "wrapped dialog in tiny pane stays needs-you");
+
+        // Resized back and redrawn: once settled with the dialog back on screen,
+        // the resize hold clears, and answering it transitions to idle.
+        a.resize(120, 35);
+        show(&a, "\x1b[2J\x1b[HDo you trust the files in this folder?\n\n● 1. Trust folder (demo)\n  2. Trust parent folder (work)\n  3. Don't trust\n");
+        a.blocked_resize = Some(ago(Duration::from_secs(3)));
+        a.last_output = ago(Duration::from_secs(1));
+        assert_eq!(a.heuristics(false), None);
+        assert_eq!(a.state, State::Blocked);
+        assert!(a.blocked_resize.is_none(), "hold clears once dialog is back and settled");
+
+        // Answering clears needs-you (including directly from a tiny resized pane).
+        a.resize(40, 12);
+        show(&a, "\x1b[2J\x1b[H");
+        a.user_input(b"1\r".to_vec());
+        show(&a, "\x1b[2J\x1b[H> \n");
+        a.last_output = ago(Duration::from_secs(3));
+        a.heuristics(false);
+        assert_eq!((a.state, a.activity.as_str()), (State::Idle, "idle"));
         a.shutdown();
     }
 

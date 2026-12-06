@@ -1214,7 +1214,7 @@ impl App {
             let name = format!("{:<w$}", crate::hooks::printable(&a.name));
             out.push_str(&format!(
                 "{:>2} {mark} {name}  {:<8}  {:<9} {:>6}  {}  {}\n",
-                i + 1,
+                self.agent_number(i),
                 a.kind.label(),
                 a.state.label(),
                 since,
@@ -1343,6 +1343,26 @@ impl App {
 
     fn index_of(&self, id: u32) -> Option<usize> {
         self.agents.iter().position(|a| a.id == id)
+    }
+
+    /// The number bound to `self.agents[i]` (`alt+1..9` and `trix ls`), kept
+    /// across reorders. Falls back to `i + 1` when unset (e.g. in unit tests
+    /// that push an agent directly).
+    pub fn agent_number(&self, i: usize) -> usize {
+        let n = self.agents[i].number;
+        if n > 0 { n } else { i + 1 }
+    }
+
+    /// Lowest positive number not currently bound to any open agent.
+    fn next_number(&self) -> usize {
+        (1..).find(|&n| !(0..self.agents.len()).any(|i| self.agent_number(i) == n)).unwrap()
+    }
+
+    /// Focus the agent bound to `number` (`alt+1..9`), wherever it is in the list.
+    pub fn focus_number(&mut self, number: usize) {
+        if let Some(i) = (0..self.agents.len()).find(|&i| self.agent_number(i) == number) {
+            self.set_focus(i);
+        }
     }
 
     /// What an agent's menu offers, in order. Nothing once it's gone. The
@@ -1941,7 +1961,9 @@ impl App {
         let mut ids = Vec::with_capacity(planned.len());
         for (plan, launched) in planned.into_iter().zip(launched) {
             ids.push(plan.and_then(|(id, p, keep)| {
-                self.agents.push(p.finish(launched)?);
+                let mut agent = p.finish(launched)?;
+                agent.number = self.next_number();
+                self.agents.push(agent);
                 self.specs.insert(id, keep);
                 Ok(id)
             }));
@@ -2024,7 +2046,8 @@ impl App {
             let kind = Kind::from_label(&meta.kind).unwrap_or(Kind::Custom);
             let base = if meta.name.is_empty() { kind.label() } else { meta.name.as_str() };
             let name = self.unique_name(base);
-            let agent = Agent::reattach_replayed(kind, name, &meta, *r);
+            let mut agent = Agent::reattach_replayed(kind, name, &meta, *r);
+            agent.number = if meta.number > 0 && !(0..self.agents.len()).any(|i| self.agent_number(i) == meta.number) { meta.number } else { self.next_number() };
             // A setup that hadn't finished comes back with what it was for.
             let setup = meta.pending_setup().cloned();
             let prompt = setup.as_ref().and(meta.first_prompt.clone());
@@ -2263,8 +2286,10 @@ impl App {
         let id = self.next_id;
         self.next_id += 1;
         let size = self.agents[idx].size;
+        let number = self.agents[idx].number;
         match Agent::spawn_in(id, clone_spec(&spec), size, self.tx.clone(), &self.socket, &self.integrations, &self.exe, self.holders) {
-            Ok(a) => {
+            Ok(mut a) => {
+                a.number = number;
                 self.agents[idx].shutdown();
                 self.agents[idx] = a;
                 if let Some(s) = self.selected.iter_mut().find(|s| **s == old_id) {
@@ -2885,6 +2910,7 @@ impl App {
         // Only needing you to go on moves an agent: not finishing, being
         // unseen or over a budget. Staying blocked doesn't move it again.
         let i = if self.agents[i].state == State::Blocked && prev != State::Blocked { self.needs_you_to_top(i) } else { i };
+        let num = self.agent_number(i);
         let a = &self.agents[i];
         let looking = i == self.focus && self.term_focused;
         let needs_you = a.state == State::Blocked;
@@ -2908,7 +2934,7 @@ impl App {
         let sound = &self.config.sound;
         let tone = if needs_you { sound.needs_you.clone() } else { sound.done.clone() };
         let tone = tone.filter_muted(sound.muted(a.kind.label(), &a.name));
-        let event = command.as_ref().map(|_| crate::events::agent_event("state", a, i + 1, Some(prev)).to_string());
+        let event = command.as_ref().map(|_| crate::events::agent_event("state", a, num, Some(prev)).to_string());
         let agent = a.name.clone();
 
         if let (Some(argv), Some(event)) = (command, event) {
@@ -2959,7 +2985,7 @@ impl App {
     fn run(&mut self, action: Action, n: usize) {
         match action {
             Action::New => self.open_new(),
-            Action::Jump => self.set_focus(n),
+            Action::Jump => self.focus_number(n + 1),
             Action::Next | Action::Prev => self.step_focus(action == Action::Next),
             Action::Attention => self.next_attention(),
             Action::Grid => {
@@ -5115,6 +5141,7 @@ mod tests {
         for (n, name) in names.iter().enumerate() {
             let mut a = crate::agent::test_agent(Kind::Claude);
             a.id = n as u32 + 1;
+            a.number = n + 1;
             a.name = (*name).into();
             // What the workspace saves it by.
             app.specs.insert(a.id, sleeper(name, Path::new("/tmp")));
@@ -5189,6 +5216,38 @@ mod tests {
         assert_eq!(app.agents[2].state, State::Done);
         assert!(app.agents[2].unseen);
         assert_eq!(order(&app), ["a", "b", "c"], "finished: no move");
+    }
+
+    #[test]
+    fn alt_number_stays_bound_to_its_agent_across_reorders() {
+        let mut app = working_agents(&["claude", "gemini", "codex", "shell"]);
+        let jump = |app: &mut App, c: char| app.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT));
+        // codex (#3) needs you and moves to the top, just before alt+3 lands.
+        hook_named(&mut app, "codex", "PermissionRequest");
+        assert_eq!(order(&app), ["codex", "claude", "gemini", "shell"]);
+        assert_eq!(app.agent_number(0), 3);
+        jump(&mut app, '3');
+        assert_eq!(app.agents[app.focus].name, "codex", "alt+3 still opens codex");
+        jump(&mut app, '1');
+        assert_eq!(app.agents[app.focus].name, "claude");
+        jump(&mut app, '2');
+        assert_eq!(app.agents[app.focus].name, "gemini");
+        jump(&mut app, '4');
+        assert_eq!(app.agents[app.focus].name, "shell");
+        // Pinning moves shell (#4) to the top; numbers stay bound.
+        app.toggle_pin(id_of(&app, "shell"));
+        assert_eq!(order(&app), ["shell", "codex", "claude", "gemini"]);
+        jump(&mut app, '3');
+        assert_eq!(app.agents[app.focus].name, "codex");
+        jump(&mut app, '4');
+        assert_eq!(app.agents[app.focus].name, "shell");
+        // Closing gemini (#2) leaves the others' numbers intact and frees 2 for reuse.
+        app.close(id_of(&app, "gemini"));
+        assert_eq!(app.next_number(), 2);
+        jump(&mut app, '2');
+        assert_eq!(app.agents[app.focus].name, "shell", "freed number does not jump elsewhere");
+        jump(&mut app, '3');
+        assert_eq!(app.agents[app.focus].name, "codex");
     }
 
     #[test]

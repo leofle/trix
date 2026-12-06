@@ -569,7 +569,8 @@ fn card_text(f: &mut Frame, app: &App, i: usize, r: Rect, compact: bool, size: S
     };
 
     let (g, gs) = glyph(app, a.state);
-    let idx = if i < 9 { format!("{}", i + 1) } else { " ".into() };
+    let num = app.agent_number(i);
+    let idx = if (1..=9).contains(&num) { format!("{num}") } else { " ".into() };
     let name_style = if selected {
         Style::new().fg(t.fg_bright).add_modifier(Modifier::BOLD)
     } else if a.state == State::Exited {
@@ -584,7 +585,7 @@ fn card_text(f: &mut Frame, app: &App, i: usize, r: Rect, compact: bool, size: S
         // focus and who needs you.
         let mut line = vec![
             Span::raw(" "),
-            Span::styled(format!("{:>2}", i + 1), idx_style),
+            Span::styled(format!("{num:>2}"), idx_style),
             Span::raw(" "),
             Span::styled(g, gs),
         ];
@@ -1326,7 +1327,7 @@ fn attention_strip(f: &mut Frame, app: &mut App, pane: Rect, t: &Theme) {
             c.set_symbol(" ").set_style(st);
         }
     }
-    let number = format!(" ({})", i + 1);
+    let number = format!(" ({})", app.agent_number(i));
     let wait = format!(" · {waited}");
     let right = app.config.keys.label(Action::Attention).map(|k| (k, "  jump "));
     let right_w = right.as_ref().map_or(0, |(k, j)| k.width() + j.width());
@@ -4150,6 +4151,38 @@ mod tests {
         assert_eq!(row(9).trim_end(), format!("  10 {idle}"));
         assert_eq!(row(10).trim_end(), format!("  11 {idle}"));
         assert_eq!(row(11).trim_end(), format!(" ▌12 {blocked}"), "the one that needs you can be named");
+        for a in &app.agents {
+            a.shutdown();
+        }
+    }
+
+    #[test]
+    fn sidebar_and_banner_show_bound_agent_numbers() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(tx, "/nonexistent.sock".into(), Default::default(), "/bin/true".into(), crate::session::Out::default());
+        app.pending_restore = None;
+        for (name, num, blocked) in [("codex", 3, true), ("claude", 1, false), ("gemini", 2, false)] {
+            let mut a = crate::agent::test_agent(crate::agent::Kind::Shell);
+            a.name = name.into();
+            a.number = num;
+            a.set_state(if blocked { State::Blocked } else { State::Idle }, false);
+            app.agents.push(a);
+        }
+        // Focus claude so the attention banner shows codex with its bound number (3).
+        app.focus = 1;
+        app.strip = Some((app.agents[0].id, std::time::Instant::now() - std::time::Duration::from_secs(1)));
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 20)).unwrap();
+        term.draw(|f| draw(f, &mut app)).unwrap();
+        let buf = term.backend().buffer();
+        let screen: String = (0..20).map(|y| (0..120).map(|x| buf[(x, y)].symbol()).collect::<String>()).collect::<Vec<_>>().join("\n");
+        assert!(screen.contains("codex (3)"), "attention banner shows bound number:\n{screen}");
+        let card_row = |i: usize| {
+            let r = app.hits.cards[i].0;
+            (0..r.width).map(|x| buf[(r.x + x, r.y)].symbol()).collect::<String>()
+        };
+        assert!(card_row(0).contains("3") && card_row(0).contains("codex"), "top card shows 3: {}", card_row(0));
+        assert!(card_row(1).contains("1") && card_row(1).contains("claude"), "second card shows 1: {}", card_row(1));
+        assert!(card_row(2).contains("2") && card_row(2).contains("gemini"), "third card shows 2: {}", card_row(2));
         for a in &app.agents {
             a.shutdown();
         }

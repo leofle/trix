@@ -660,27 +660,32 @@ pub(crate) fn caller_name(app: &App, from: Option<u32>) -> Option<String> {
 
 /// An agent by exact name, or by its number in the sidebar.
 pub fn resolve<'a>(names: impl ExactSizeIterator<Item = &'a str> + Clone, target: &str) -> Result<usize, String> {
-    let exact: Vec<usize> = names.clone().enumerate().filter(|(_, n)| *n == target).map(|(i, _)| i).collect();
+    resolve_numbered(names.enumerate().map(|(i, n)| (n, i + 1)), target)
+}
+
+/// An agent by exact name, or by its bound number.
+pub fn resolve_numbered<'a>(agents: impl ExactSizeIterator<Item = (&'a str, usize)> + Clone, target: &str) -> Result<usize, String> {
+    let exact: Vec<usize> = agents.clone().enumerate().filter(|(_, (n, _))| *n == target).map(|(i, _)| i).collect();
     match exact.as_slice() {
         [i] => return Ok(*i),
         [] => {}
         _ => return Err(format!("{} agents are named '{target}' — rename one (alt+r), or use its number", exact.len())),
     }
-    let len = names.len();
     if let Ok(n) = target.parse::<usize>()
-        && (1..=len).contains(&n)
+        && n > 0
+        && let Some(i) = agents.clone().position(|(_, num)| num == n)
     {
-        return Ok(n - 1);
+        return Ok(i);
     }
-    if len == 0 {
+    if agents.len() == 0 {
         return Err(format!("no agent '{target}': the workspace is empty"));
     }
-    let have: Vec<&str> = names.collect();
+    let have: Vec<&str> = agents.map(|(n, _)| n).collect();
     Err(format!("no agent '{target}' (agents: {})", have.join(", ")))
 }
 
 fn find(app: &App, target: &str) -> Result<usize, String> {
-    resolve(app.agents.iter().map(|a| a.name.as_str()), target)
+    resolve_numbered(app.agents.iter().enumerate().map(|(i, a)| (a.name.as_str(), app.agent_number(i))), target)
 }
 
 fn not_self(a: &Agent, from: Option<u32>, what: &str) -> Result<(), String> {
@@ -1217,7 +1222,7 @@ fn listing_json(app: &App, from: Option<u32>) -> String {
         .enumerate()
         .map(|(i, a)| JsonAgent {
             id: a.id,
-            number: i + 1,
+            number: app.agent_number(i),
             name: &a.name,
             kind: a.kind.label(),
             state: match a.state {
@@ -1689,6 +1694,18 @@ mod tests {
         let twins = ["x", "x"];
         assert!(resolve(twins.iter().copied(), "x").unwrap_err().contains("2 agents"));
         assert!(resolve([].iter().copied(), "x").unwrap_err().contains("empty"));
+    }
+
+    #[test]
+    fn resolves_by_bound_number_after_reorder() {
+        let agents = [("codex", 3), ("claude", 1), ("gemini", 2)];
+        let r = |t: &str| resolve_numbered(agents.into_iter(), t);
+        assert_eq!(r("3"), Ok(0), "bound number finds codex at index 0");
+        assert_eq!(r("1"), Ok(1));
+        assert_eq!(r("2"), Ok(2));
+        // A gap from a closed agent doesn't match by position.
+        let gapped = [("codex", 3), ("claude", 1)];
+        assert!(resolve_numbered(gapped.into_iter(), "2").is_err());
     }
 
     #[test]
