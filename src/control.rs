@@ -714,9 +714,19 @@ pub fn send_refusal(a: &Agent) -> Option<String> {
     }
     match a.state {
         State::Idle | State::Working | State::Done => {
-            // The state can lag behind the screen, or a parallel tool's hook
-            // can fire while a permission dialog is still waiting.
-            if a.screen_needs_input() {
+            // Hooked agents report turn ends via hooks, so `Done` (and `Idle`
+            // after a turn) are back at the input prompt. Still inspect the
+            // live dialog region at the bottom while `Working` (hook lag,
+            // parallel tools, or screen-only approvals), before the first turn
+            // (`SessionStart` arrives before startup trust dialogs), or for
+            // unhooked agents.
+            let check_screen = match a.state {
+                State::Working => true,
+                State::Idle => !a.hooked || !a.turn_seen,
+                State::Done => !a.hooked,
+                _ => false,
+            };
+            if check_screen && a.screen_live_prompt() {
                 Some(format!(
                     "'{}' has a prompt on screen: Enter would answer it — leave it to the human, or --force",
                     a.name
@@ -1763,6 +1773,128 @@ mod tests {
             assert!(why.contains("prompt on screen"), "{s:?}: {why}");
         }
         a.shutdown();
+    }
+
+    #[test]
+    fn send_allows_quoted_prompt_in_output_and_scrollback() {
+        let mut a = test_agent(Kind::Antigravity);
+        let mut p: alacritty_terminal::vte::ansi::Processor = Default::default();
+        // Quoted prompt wording in a message (even while Working or unhooked).
+        p.advance(
+            &mut *a.term.lock(),
+            b"Fixed the bug where \"Do you trust this folder? / Yes, I trust this folder\" tripped the guard.\r\n",
+        );
+        a.last_output = Instant::now();
+        for s in [State::Idle, State::Working, State::Done] {
+            a.set_state(s, true);
+            assert_eq!(send_refusal(&a), None, "quoted prompt in prose must not block in {s:?}");
+        }
+
+        // Quoted multiline dialog in earlier output above a normal input composer.
+        p.advance(
+            &mut *a.term.lock(),
+            concat!(
+                "\x1b[2J\x1b[H",
+                "Here is the dialog from the logs:\r\n",
+                "Do you trust the files in this folder?\r\n",
+                "\u{25cf} 1. Trust folder (demo)\r\n",
+                "  2. Trust parent folder (work)\r\n",
+                "  3. Don't trust\r\n",
+                "\r\n",
+                "Fixed and all tests pass.\r\n",
+                "\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\r\n",
+                "\u{276f} \r\n",
+                "\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\r\n",
+                "  bypass permissions on\r\n",
+            )
+            .as_bytes(),
+        );
+        a.last_output = Instant::now();
+        for s in [State::Idle, State::Working, State::Done] {
+            a.set_state(s, true);
+            assert_eq!(send_refusal(&a), None, "quoted dialog above composer must not block in {s:?}");
+        }
+
+        // Even a verbatim dialog followed by ordinary output (no composer drawn).
+        p.advance(
+            &mut *a.term.lock(),
+            concat!(
+                "\x1b[2J\x1b[H",
+                "Do you trust this folder?\r\n",
+                "\u{276f} 1. Yes, I trust this folder\r\n",
+                "  2. No, exit\r\n",
+                "Enter to confirm \u{00b7} Esc to cancel\r\n",
+                "That was the old dialog; finished the fix.\r\n",
+            )
+            .as_bytes(),
+        );
+        a.last_output = Instant::now();
+        assert_eq!(send_refusal(&a), None, "dialog followed by ordinary prose must not block");
+
+        // A hooked agent in Done is back at its prompt even if its last lines
+        // printed a verbatim dialog from another pane.
+        let mut hooked = test_agent(Kind::Claude);
+        hooked.hooked = true;
+        hooked.turn_seen = true;
+        hooked.set_state(State::Done, true);
+        p.advance(&mut *hooked.term.lock(), b"Do you want to proceed?\r\n1. Yes\r\n2. No\r\n");
+        hooked.last_output = Instant::now();
+        assert_eq!(send_refusal(&hooked), None, "hooked agent in Done must not block");
+        // While Working (or Idle before first turn), a real prompt still blocks.
+        hooked.set_state(State::Working, true);
+        assert!(send_refusal(&hooked).is_some(), "hooked agent in Working with live prompt must block");
+        hooked.turn_seen = false;
+        hooked.set_state(State::Idle, true);
+        assert!(send_refusal(&hooked).is_some(), "hooked agent before first turn on trust dialog must block");
+
+        a.shutdown();
+        hooked.shutdown();
+    }
+
+    #[test]
+    fn send_refuses_real_trust_and_permission_dialogs() {
+        let mut p: alacritty_terminal::vte::ansi::Processor = Default::default();
+        let cases: &[(Kind, &str, &str)] = &[
+            (
+                Kind::Claude,
+                "claude trust dialog",
+                " Quick safety check: Is this a project you trust?\r\n \u{276f} No, exit\r\n   Yes, I trust this folder\r\n Enter to confirm \u{00b7} Esc to cancel\r\n",
+            ),
+            (
+                Kind::Gemini,
+                "gemini trust dialog in box",
+                "\u{256d}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{256e}\r\n\u{2502} Do you trust the files in this folder? \u{2502}\r\n\u{2502} \u{25cf} 1. Trust folder (demo)               \u{2502}\r\n\u{2502}   2. Trust parent folder (work)        \u{2502}\r\n\u{2502}   3. Don't trust                       \u{2502}\r\n\u{2570}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{256f}\r\n",
+            ),
+            (
+                Kind::Antigravity,
+                "antigravity trust dialog",
+                "Do you trust the contents of this project?\r\n\r\n\u{276f} Yes, I trust this folder\r\n  No, exit\r\n",
+            ),
+            (
+                Kind::Antigravity,
+                "antigravity command approval",
+                "Requesting permission for:\r\n   curl -sI https://example.com\r\n\r\nRun this command?\r\n> 1. Yes, run command\r\n  4. No, cancel\r\n\r\n  \u{2191}/\u{2193} Navigate \u{00b7} tab Amend\r\n",
+            ),
+            (
+                Kind::Codex,
+                "codex trust dialog",
+                "  Your trust decision will be saved.\r\n\u{203a} 1. Trust and continue\r\n  2. Back to Agent Command Center\r\n  enter continue \u{00b7} esc back\r\n",
+            ),
+            (
+                Kind::Claude,
+                "inline y/n prompt",
+                "Allow command `rm -rf dist`? (y/N)\r\n",
+            ),
+        ];
+        for &(kind, label, screen) in cases {
+            let mut a = test_agent(kind);
+            a.set_state(State::Idle, true);
+            p.advance(&mut *a.term.lock(), screen.as_bytes());
+            a.last_output = Instant::now();
+            let why = send_refusal(&a).unwrap_or_else(|| panic!("{label} should refuse send"));
+            assert!(why.contains("prompt on screen"), "{label}: {why}");
+            a.shutdown();
+        }
     }
 
     #[test]

@@ -1806,6 +1806,13 @@ impl Agent {
         self.screen_prompts().0
     }
 
+    /// Does the bottom of the live screen show an active dialog where Enter
+    /// would answer a prompt (not prompt wording merely quoted or discussed in
+    /// recent output)? Used by `trix send` and broadcast guards.
+    pub fn screen_live_prompt(&self) -> bool {
+        self.screen_prompts().2
+    }
+
     /// Does the screen show this agent's own approval prompt, by wording only
     /// it uses? Stricter than `screen_needs_input`: safe mid-turn, when the
     /// agent's prose is on screen too.
@@ -1821,7 +1828,7 @@ impl Agent {
         if self.kind == Kind::Antigravity && self.hooked { self.screen_kind_prompt() } else { self.screen_question() }
     }
 
-    fn screen_prompts(&self) -> (bool, bool) {
+    fn screen_prompts(&self) -> (bool, bool, bool) {
         // Only output or a resize changes the screen: while an agent sits
         // quiet, the heuristics ask this 4 times a second, for nothing.
         let key = (self.last_output, self.last_resize);
@@ -1832,7 +1839,8 @@ impl Agent {
         }
         let text = self.screen_bottom();
         let own = kind_prompt(self.kind, &text);
-        let v = (own || needs_input(&text), own);
+        let live = live_prompt(self.kind, &text);
+        let v = (own || needs_input(&text), own, live);
         self.screen_seen.set(Some((key, v)));
         v
     }
@@ -2155,6 +2163,327 @@ fn kind_prompt(kind: Kind, screen: &str) -> bool {
     }
 }
 
+/// Does the bottom of the screen show an active, live interactive prompt
+/// where Enter would answer a dialog (trust dialog, permission prompt,
+/// question menu, or inline y/n prompt) — rather than prompt wording merely
+/// quoted or discussed in recent output?
+fn live_prompt(kind: Kind, screen: &str) -> bool {
+    let raw: Vec<&str> = screen.lines().map(str::trim_end).collect();
+    let active = active_bottom(kind, &raw);
+    if active.is_empty() {
+        return false;
+    }
+    let lines: Vec<String> = active
+        .iter()
+        .filter(|l| !is_border_line(l))
+        .map(|l| strip_box_walls(l).trim().to_lowercase())
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.is_empty() || looks_like_input_prompt(kind, &lines) {
+        return false;
+    }
+    let last = lines.last().map(String::as_str).unwrap_or_default();
+    if is_dialog_footer(kind, last) {
+        return true;
+    }
+    if is_dialog_choice(kind, last) {
+        if lines.iter().rev().take(6).any(|l| is_unambiguous_choice(kind, l)) {
+            return true;
+        }
+        let has_yes = lines.iter().rev().take(5).any(|l| is_yes_choice(l));
+        let has_no = lines.iter().rev().take(5).any(|l| is_no_choice(l));
+        if has_yes && has_no {
+            return true;
+        }
+        if lines.iter().any(|l| is_dialog_header(kind, l))
+            && lines.iter().rev().take(5).any(|l| has_selector_prefix(l) || is_yes_choice(l) || is_no_choice(l))
+        {
+            return true;
+        }
+    }
+    if is_inline_prompt(kind, last) {
+        return true;
+    }
+    if kind == Kind::Antigravity
+        && lines.iter().rev().take(3).any(|l| l.contains("paste the authorization code below"))
+        && last.starts_with("authorization code")
+    {
+        return true;
+    }
+    if kind == Kind::Gemini
+        && lines.iter().rev().take(4).any(|l| l.starts_with("do you trust the following folders being added"))
+        && last.starts_with("- ")
+    {
+        return true;
+    }
+    false
+}
+
+fn is_hrule(s: &str) -> bool {
+    let t = s.trim();
+    t.chars().count() >= 4 && t.chars().all(|c| matches!(c, '─' | '━' | '═' | '╌' | '┄' | '-'))
+}
+
+fn is_box_top(s: &str) -> bool {
+    let t = s.trim();
+    matches!(t.chars().next(), Some('╭' | '┌' | '┏' | '╔'))
+        && matches!(t.chars().last(), Some('╮' | '┐' | '┓' | '╗'))
+        && t.chars().count() >= 4
+}
+
+fn is_box_bottom(s: &str) -> bool {
+    let t = s.trim();
+    matches!(t.chars().next(), Some('╰' | '└' | '┗' | '╚'))
+        && matches!(t.chars().last(), Some('╯' | '┘' | '┛' | '╝'))
+        && t.chars().count() >= 4
+}
+
+fn is_border_line(s: &str) -> bool {
+    let t = s.trim();
+    t.is_empty() || is_hrule(t) || is_box_top(t) || is_box_bottom(t)
+}
+
+fn strip_box_walls(s: &str) -> &str {
+    let t = s.trim();
+    let t = t.strip_prefix(|c| matches!(c, '│' | '┃' | '║')).unwrap_or(t);
+    t.strip_suffix(|c| matches!(c, '│' | '┃' | '║')).unwrap_or(t)
+}
+
+/// Narrow `raw` to the active widget at the bottom of the screen: a closed
+/// bottom box (`╭──╮ … ╰──╯`) or a ruled composer (`──── / ❯ / ────`) excludes
+/// earlier conversation output above it.
+fn active_bottom<'a>(kind: Kind, raw: &'a [&'a str]) -> &'a [&'a str] {
+    let mut end = raw.len();
+    while end > 0 && raw[end - 1].trim().is_empty() {
+        end -= 1;
+    }
+    let slice = &raw[..end];
+    if slice.is_empty() {
+        return slice;
+    }
+    // 1. Closed box at the bottom (with at most 2 status lines below `╰──╯`).
+    let search_from = slice.len().saturating_sub(3);
+    if let Some(rel) = slice[search_from..].iter().rposition(|l| is_box_bottom(l)) {
+        let bot = search_from + rel;
+        if let Some(top) = slice[..bot].iter().rposition(|l| is_box_top(l)) {
+            let below = &slice[bot + 1..];
+            let below_has_dialog = below.iter().any(|l| {
+                let c = strip_box_walls(l).trim().to_lowercase();
+                !c.is_empty() && (is_dialog_footer(kind, &c) || is_unambiguous_choice(kind, &c) || is_yes_choice(&c) || is_no_choice(&c) || is_inline_prompt(kind, &c))
+            });
+            if !below_has_dialog {
+                return &slice[top + 1..bot];
+            }
+        }
+    }
+    // 2. Ruled input composer at the bottom (`────` / prompt / `────` + status).
+    if let Some(rel) = slice[search_from..].iter().rposition(|l| is_hrule(l)) {
+        let bot = search_from + rel;
+        let top_min = bot.saturating_sub(5);
+        if let Some(top_rel) = slice[top_min..bot].iter().rposition(|l| is_hrule(l)) {
+            let top = top_min + top_rel;
+            let inside = &slice[top + 1..bot];
+            let is_dialog = inside.iter().any(|l| {
+                let c = strip_box_walls(l).trim().to_lowercase();
+                !c.is_empty() && (is_dialog_footer(kind, &c) || is_unambiguous_choice(kind, &c) || is_yes_choice(&c) || is_no_choice(&c) || is_dialog_header(kind, &c))
+            });
+            if !is_dialog {
+                return inside;
+            }
+        }
+    }
+    slice
+}
+
+fn looks_like_input_prompt(kind: Kind, lines: &[String]) -> bool {
+    let last = lines.last().map(String::as_str).unwrap_or_default();
+    if is_dialog_footer(kind, last) || is_unambiguous_choice(kind, last) || is_yes_choice(last) || is_no_choice(last) {
+        return false;
+    }
+    let is_composer_line = |l: &str| {
+        matches!(l, "❯" | ">" | "›")
+            || l.starts_with("› ask ")
+            || l.starts_with("> type your message")
+            || l.starts_with("❯ try ")
+            || l.starts_with("❯ ask ")
+    };
+    if is_composer_line(last) {
+        return true;
+    }
+    lines.len() >= 2 && is_composer_line(&lines[lines.len() - 2]) && !is_dialog_choice(kind, last)
+}
+
+fn has_selector_prefix(s: &str) -> bool {
+    let cur = s.trim_start();
+    ["(○)", "(●)", "❯", "›", ">", "●", "○", "→", "⟩"].iter().any(|p| cur.starts_with(p))
+}
+
+/// Strip a dialog choice marker (`❯`, `›`, `>`, `●`, `○`, `(○)`, `(●)`, `→`, `⟩`)
+/// and/or an option number (`1.`, `1)`, `1 `). Never strips quotes or prose.
+fn strip_choice_prefix(s: &str) -> (bool, &str) {
+    let mut cur = s.trim_start();
+    let mut had = false;
+    for prefix in ["(○)", "(●)", "❯", "›", ">", "●", "○", "→", "⟩"] {
+        if let Some(rest) = cur.strip_prefix(prefix) {
+            cur = rest.trim_start();
+            had = true;
+            break;
+        }
+    }
+    let digits = cur.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if (1..=2).contains(&digits) {
+        let after = &cur[digits..];
+        if let Some(rest) = after.strip_prefix('.').or_else(|| after.strip_prefix(')')).or_else(|| after.strip_prefix(' ')) {
+            cur = rest.trim_start();
+            had = true;
+        }
+    }
+    (had, cur)
+}
+
+fn is_dialog_footer(kind: Kind, line: &str) -> bool {
+    if line.contains('"') || line.contains('\'') || line.contains('`') {
+        return false;
+    }
+    let starts = |ps: &[&str]| ps.iter().any(|p| line.starts_with(p));
+    if starts(&["enter to confirm", "press enter to confirm", "enter to select", "esc to cancel", "↑/↓", "up/down"])
+        || (line.contains('·')
+            && ["enter to confirm", "enter to select", "esc to cancel", "enter continue", "enter confirm", "enter select", "enter review"]
+                .iter()
+                .any(|p| line.contains(p)))
+    {
+        return true;
+    }
+    match kind {
+        Kind::Grok => {
+            ["ctrl+o:always-approve", "ctrl+o:yolo", "tab:next answer", "x:dismiss"].iter().any(|p| line.contains(p))
+                && line.contains(':')
+                && (line.contains("  ") || starts(&["1-", "tab:", "ctrl+", "x:"]))
+        }
+        Kind::Muse => {
+            starts(&["use up/down or 1/2, then enter. esc quits.", "enter / a: trust this hook", "esc continues without trusting", "submit row to continue"])
+                || (line.contains('·') && line.contains("to switch question"))
+        }
+        Kind::Codex => starts(&["enter continue", "enter confirm", "t trust all"]),
+        Kind::Antigravity => starts(&["↑/↓ navigate"]) && (line.contains("enter select") || line.contains("tab amend")),
+        _ => false,
+    }
+}
+
+fn is_yes_choice(line: &str) -> bool {
+    let (had, rest) = strip_choice_prefix(line);
+    had && (rest == "yes" || rest.starts_with("yes,") || rest.starts_with("yes "))
+}
+
+fn is_no_choice(line: &str) -> bool {
+    let (had, rest) = strip_choice_prefix(line);
+    (had && (rest == "no" || rest.starts_with("no,") || rest.starts_with("no ")))
+        || matches!(rest, "no, exit" | "no, cancel" | "no, quit" | "don't trust" | "reject" | "quit")
+}
+
+fn is_unambiguous_choice(kind: Kind, line: &str) -> bool {
+    let (had, rest) = strip_choice_prefix(line);
+    if rest == "yes, i trust this folder" || rest == "yes, proceed" || rest.starts_with("yes, and don't ask") {
+        return true;
+    }
+    match kind {
+        Kind::Grok => rest.starts_with("no, reject (type to add feedback)") || (had && (rest == "yes, proceed" || rest == "no, quit")),
+        Kind::OpenCode => rest.starts_with("allow once") && rest.contains("allow always"),
+        Kind::Cursor => (rest.starts_with("skip") && rest.contains("(esc or n)")) || (had && rest.starts_with("run (once)")),
+        Kind::Copilot => rest.starts_with("no, and tell copilot what to do differently"),
+        Kind::Muse => {
+            rest.starts_with("always allow in this workspace")
+                || rest.starts_with("always allow outside the sandbox")
+                || rest.starts_with("yes, don't ask again this session")
+                || (had && rest.starts_with("allow once"))
+        }
+        Kind::Gemini => rest.starts_with("no, suggest changes (esc)") || (had && rest.starts_with("trust folder (")),
+        Kind::Antigravity => {
+            rest.starts_with("yes, i trust this folder")
+                || rest.starts_with("yes, run command")
+                || rest.starts_with("no, deny")
+                || rest.starts_with("no, reject this change")
+                || rest.starts_with("no, and tell ")
+                || rest.starts_with("no, and always deny ")
+        }
+        Kind::Codex => {
+            rest.starts_with("trust and continue") || rest.starts_with("trust all and continue") || rest.starts_with("continue without trusting")
+        }
+        _ => false,
+    }
+}
+
+fn is_dialog_choice(kind: Kind, line: &str) -> bool {
+    is_unambiguous_choice(kind, line)
+        || is_yes_choice(line)
+        || is_no_choice(line)
+        || {
+            let (had, rest) = strip_choice_prefix(line);
+            had && !rest.is_empty() && !rest.starts_with('"') && !rest.starts_with('\'') && !rest.starts_with('`') && rest.len() <= 80
+        }
+}
+
+fn strip_header_prefix(s: &str) -> &str {
+    let cur = s.trim_start();
+    for prefix in ["⚠", "△", "?", "!"] {
+        if let Some(rest) = cur.strip_prefix(prefix) {
+            return rest.trim_start();
+        }
+    }
+    cur
+}
+
+fn is_standalone_header(kind: Kind, line: &str) -> bool {
+    let h = strip_header_prefix(line);
+    if h.starts_with("do you trust this folder?")
+        || h.starts_with("do you trust the files in this folder?")
+        || h.starts_with("do you trust the contents of this directory?")
+        || h.starts_with("do you trust the contents of this project?")
+        || h.starts_with("do you trust this workspace?")
+        || h.starts_with("do you trust the following folders being added")
+    {
+        return true;
+    }
+    match kind {
+        Kind::OpenCode => line.starts_with('△') && h.starts_with("permission required"),
+        Kind::Cursor => h.starts_with("waiting for approval...") || h.starts_with("workspace trust required"),
+        Kind::Copilot => h.starts_with("confirm folder trust"),
+        Kind::Antigravity => h.starts_with("select login method:") || h.starts_with("requesting permission for:"),
+        Kind::Codex => h.starts_with("hooks need review") || h.contains("hooks need review before they can run"),
+        _ => false,
+    }
+}
+
+fn is_dialog_header(kind: Kind, line: &str) -> bool {
+    if is_standalone_header(kind, line) {
+        return true;
+    }
+    let h = strip_header_prefix(line);
+    h.starts_with("do you want to ")
+        || h.starts_with("allow command")
+        || h.starts_with("allow this")
+        || h.starts_with("allow execution of:")
+        || h.starts_with("run this command?")
+        || h.starts_with("accept this file edit?")
+        || h.starts_with("quick safety check:")
+}
+
+fn is_inline_prompt(kind: Kind, line: &str) -> bool {
+    if is_standalone_header(kind, line) {
+        return true;
+    }
+    let h = strip_header_prefix(line);
+    let trimmed = h.trim_end_matches(|c: char| c.is_whitespace() || c == ':' || c == '?');
+    if (trimmed.ends_with("(y/n)") || trimmed.ends_with("[y/n]") || trimmed.ends_with("(yes/no)"))
+        && !h.starts_with('"')
+        && !h.starts_with('\'')
+        && !h.starts_with('`')
+    {
+        return true;
+    }
+    h.starts_with("press enter to confirm") || h.starts_with("enter to confirm")
+}
+
 /// Grok Build's title (`notifications/title.rs`): "⚠ Action Required" while
 /// a permission waits, a braille spinner and what it does while busy, then
 /// the session name and "grok", parts joined by " - ".
@@ -2163,8 +2492,8 @@ const GROK_ATTENTION: &str = "Action Required";
 const GROK_BLINK: Duration = Duration::from_millis(1500);
 
 /// The screen last read, by (last output, last resize): (any prompt, the
-/// agent's own prompt).
-type ScreenSeen = ((Instant, Instant), (bool, bool));
+/// agent's own prompt, a live dialog at the bottom).
+type ScreenSeen = ((Instant, Instant), (bool, bool, bool));
 
 #[derive(Debug, PartialEq)]
 enum TitleSignal {
@@ -3580,6 +3909,42 @@ mod tests {
         assert!(!needs_input(""));
         assert!(!needs_input("I'd approve of this approach; the yes branch is fine."));
         assert!(!needs_input("$ cargo test\n test result: ok"));
+    }
+
+    #[test]
+    fn live_prompt_distinguishes_dialogs_from_quoted_output() {
+        // Real dialogs across agent kinds match.
+        assert!(live_prompt(Kind::Claude, "Do you want to proceed?\n ❯ 1. Yes\n   2. No"));
+        assert!(live_prompt(Kind::Claude, "Quick safety check: Is this a project you trust?\n ❯ No, exit\n   Yes, I trust this folder\n Enter to confirm · Esc to cancel"));
+        assert!(live_prompt(Kind::Claude, "Which database?\n ❯ 1. Postgres\n   2. SQLite\n Enter to select · ↑/↓ to navigate · Esc to cancel"));
+        assert!(live_prompt(Kind::Gemini, "╭────────────────────────────────────────╮\n│ Do you trust the files in this folder? │\n│ ● 1. Trust folder (demo)               │\n│   2. Trust parent folder (work)        │\n│   3. Don't trust                       │\n╰────────────────────────────────────────╯\n  ~/work (main)   gemini-2.5-pro"));
+        assert!(live_prompt(Kind::Gemini, "Allow execution of: 'rm'?\n● 1. Allow once\n  3. No, suggest changes (esc)"));
+        assert!(live_prompt(Kind::Antigravity, "Do you trust the contents of this project?\n\n❯ Yes, I trust this folder\n  No, exit"));
+        assert!(live_prompt(Kind::Antigravity, "Requesting permission for:\n  curl -sI https://example.com\nRun this command?\n> 1. Yes, run command\n  4. No, cancel\n  ↑/↓ Navigate · tab Amend"));
+        assert!(live_prompt(Kind::Codex, "  Your trust decision will be saved.\n› 1. Trust and continue\n  2. Back to Agent Command Center\n  enter continue · esc back"));
+        assert!(live_prompt(Kind::Grok, "Allow bash?\n (○) Yes\n (○) No, reject (type to add feedback)\n1-3:select  Tab:next option  Ctrl+o:always-approve  Ctrl+c:cancel"));
+        assert!(live_prompt(Kind::OpenCode, "△ Permission required\n  $ rm -rf dist\n  Allow once   Allow always   Reject"));
+        assert!(live_prompt(Kind::Cursor, "Run this command?\n → Run (once) (y)\n   Skip (esc or n)"));
+        assert!(live_prompt(Kind::Copilot, "│ Confirm folder trust │\n│ Do you trust the files in this folder? │\n│ ❯ 1. Yes │"));
+        assert!(live_prompt(Kind::Muse, "Do you trust this workspace?\n⟩ 1  Trust and continue\n  2  Quit\nUse Up/Down or 1/2, then Enter. Esc quits."));
+        assert!(live_prompt(Kind::Claude, "Allow command `rm -rf dist`? (y/N)"));
+
+        // Quoted prompt wording, prose, diffs, and scrollback above composers do not match.
+        for kind in [Kind::Claude, Kind::Antigravity, Kind::Gemini, Kind::Codex] {
+            assert!(!live_prompt(kind, "An agent wrote \"Do you trust this folder? / Yes, I trust this folder\" in a message."), "{kind:?}");
+            assert!(!live_prompt(kind, "\"Do you trust this folder? / Yes, I trust this folder\""), "{kind:?}");
+            assert!(!live_prompt(kind, "Would you like to add tests too?"), "{kind:?}");
+            assert!(!live_prompt(kind, "Which approach should we take?\n1. Refactor control.rs\n2. Keep agent.rs"), "{kind:?}");
+            assert!(!live_prompt(kind, "+ assert!(needs_input(\"Do you want to proceed?\\n ❯ 1. Yes\\n   2. No\"));"), "{kind:?}");
+            assert!(!live_prompt(
+                kind,
+                "Do you trust the files in this folder?\n● 1. Trust folder (demo)\n  3. Don't trust\n╭────────────────────────────╮\n│ > Type your message...     │\n╰────────────────────────────╯\n  ~/work (main)"
+            ), "{kind:?}");
+            assert!(!live_prompt(
+                kind,
+                "Do you trust this folder?\n❯ 1. Yes, I trust this folder\n  2. No, exit\n────────────────────────────\n❯ \n────────────────────────────\n  bypass permissions"
+            ), "{kind:?}");
+        }
     }
 
     // ── command lines ──
