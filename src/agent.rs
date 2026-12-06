@@ -256,6 +256,8 @@ impl Meta {
 
 pub struct Agent {
     pub id: u32,
+    /// Bound number (`alt+1..9` and `trix ls`), kept across reorders.
+    pub number: usize,
     pub name: String,
     pub kind: Kind,
     pub cwd: PathBuf,
@@ -309,6 +311,9 @@ pub struct Agent {
     /// Last Esc/Enter the human pressed while this agent was blocked.
     pub dismissed_at: Option<Instant>,
     last_resize: Instant,
+    /// Last resize while `State::Blocked` with a prompt on screen: holds
+    /// screen-based disappearance heuristics across the 2s redraw window.
+    blocked_resize: Option<Instant>,
     pub activity: String,
     pub last_prompt: Option<String>,
     /// The conversation this agent is in, as its hooks last reported it.
@@ -371,6 +376,9 @@ pub struct Agent {
     /// permission prompt comes as a notification with no tool in it, so
     /// this says what the approval is for.
     pending_tool: Option<String>,
+    /// The tool waiting on approval while `state == State::Blocked`, so a
+    /// different tool's `PostToolUse` doesn't clear a prompt still on screen.
+    blocked_tool: Option<String>,
     /// A clone's: the conversation it was forked from. Its `session` is
     /// that one until the agent reports its own, and isn't its to save
     /// meanwhile: resumed, it would go on in the original's conversation.
@@ -449,9 +457,11 @@ pub struct Meta {
     pub session: Option<String>,
     #[serde(default)]
     pub session_named_by_trix: bool,
-    /// Its place in the list, and whether it had the focus.
+    /// Its place in the list, bound number, and whether it had the focus.
     #[serde(default)]
     pub pos: usize,
+    #[serde(default)]
+    pub number: usize,
     #[serde(default)]
     pub focused: bool,
     #[serde(default)]
@@ -580,12 +590,12 @@ fn read_holder(line: HeldLine, term: Arc<FairMutex<Term<Listener>>>, listener: L
             loop {
                 match frames.next_frame() {
                     Ok(Some((OUTPUT, bytes))) => {
-                        parser.advance(&mut *term.lock(), &bytes);
+                        parser.advance(&mut *term.lock(), bytes);
                         listener.send_event(TermEvent::Wakeup);
                     }
                     Ok(Some((EXIT, code))) => {
                         exited = true;
-                        let code = serde_json::from_slice::<Option<i32>>(&code).ok().flatten();
+                        let code = serde_json::from_slice::<Option<i32>>(code).ok().flatten();
                         let _ = listener.tx.send(AppEvent::Exit(listener.id, code));
                         listener.send_event(TermEvent::Wakeup);
                     }
@@ -1052,6 +1062,7 @@ impl Agent {
             session: self.session.clone(),
             session_named_by_trix: self.session_named_by_trix,
             pos,
+            number: self.number,
             focused,
             pinned: self.pinned,
             parked,
@@ -1088,6 +1099,7 @@ impl Agent {
         spark.extend(std::iter::repeat_n(0, SPARK_LEN));
         Agent {
             id: p.id,
+            number: 0,
             name: p.name,
             kind: p.kind,
             cwd: p.cwd,
@@ -1115,6 +1127,7 @@ impl Agent {
             reported: false,
             dismissed_at: None,
             last_resize: now,
+            blocked_resize: None,
             activity: "launching".into(),
             last_prompt: None,
             session_named_by_trix: false,
@@ -1144,6 +1157,7 @@ impl Agent {
             installing: None,
             amp_welcome_at: None,
             pending_tool: None,
+            blocked_tool: None,
             forked_from: None,
             family: None,
             inherited: Default::default(),
@@ -1166,6 +1180,7 @@ impl Agent {
         const GAP: Duration = Duration::from_millis(30);
         let now = Instant::now();
         self.last_input = now;
+        self.blocked_resize = None;
         self.away = false;
         self.note_asked();
         let start = now.max(self.submit_free + GAP);
@@ -1185,6 +1200,7 @@ impl Agent {
 
     pub fn user_input(&mut self, bytes: Vec<u8>) {
         self.last_input = Instant::now();
+        self.blocked_resize = None;
         self.away = false;
         self.note_asked();
         self.write(bytes);
@@ -1195,8 +1211,18 @@ impl Agent {
         if self.size == (cols, lines) {
             return;
         }
+        let now = Instant::now();
+        // Only arm the redraw hold if a prompt is on screen before the resize
+        // (or a prior resize's 2s hold is still active during a multi-step
+        // resize), so resizing right after answering/dismissing never re-arms it.
+        let hold = self.state == State::Blocked
+            && (self.screen_prompt_active()
+                || self.blocked_resize.is_some_and(|t| now.duration_since(t) < Duration::from_secs(2)));
         self.size = (cols, lines);
-        self.last_resize = Instant::now();
+        self.last_resize = now;
+        if hold {
+            self.blocked_resize = Some(now);
+        }
         self.io.resize((cols, lines));
         self.term.lock().resize(TermSize { cols: cols as usize, lines: lines as usize });
     }
@@ -1245,6 +1271,10 @@ impl Agent {
         // Done: a prompt sent mid-turn waits for that turn to end first.
         if !matches!(s, State::Idle | State::Done) {
             self.prompted = None;
+        }
+        if s != State::Blocked {
+            self.blocked_tool = None;
+            self.blocked_resize = None;
         }
         match s {
             State::Working => {
@@ -1401,22 +1431,31 @@ impl Agent {
                 self.turn_seen = true;
                 self.tools_used += 1;
                 if tool == "AskUserQuestion" {
+                    self.blocked_tool = Some(tool);
                     self.activity = msg.detail.clone().unwrap_or_else(|| "has a question".into());
                     return self.set_state(State::Blocked, focused);
+                }
+                if self.state == State::Blocked && self.screen_question() {
+                    return None;
                 }
                 self.activity = described(&msg.detail);
                 self.pending_tool = Some(self.activity.clone());
                 self.set_state(State::Working, focused)
             }
             "PostToolUse" => {
-                self.pending_tool = None;
                 if self.state == State::Blocked {
+                    let same = !tool.is_empty() && self.blocked_tool.as_deref() == Some(tool.as_str());
+                    if !same && self.screen_question() {
+                        return None;
+                    }
                     self.activity = format!("{tool} ✓");
                 }
+                self.pending_tool = None;
                 self.set_state(State::Working, focused)
             }
             // Grok's permission prompt carries a message, not a tool: show it as is.
             "PermissionRequest" if msg.source == "grok" && msg.detail.as_deref().is_some_and(|d| !d.is_empty()) => {
+                self.blocked_tool = (!tool.is_empty()).then_some(tool);
                 self.activity = hooks::one_line(msg.detail.as_deref().unwrap_or_default(), 60);
                 self.set_state(State::Blocked, focused)
             }
@@ -1425,6 +1464,7 @@ impl Agent {
             // what it asks about. Amp's thread says only that it waits on
             // an approval.
             "PermissionRequest" if matches!(msg.source.as_str(), "copilot" | "muse" | "gemini" | "amp") => {
+                self.blocked_tool = (!tool.is_empty()).then_some(tool);
                 self.activity = match (&self.pending_tool, msg.detail.as_deref().filter(|d| !d.is_empty())) {
                     (Some(t), _) => format!("approve {t}"),
                     (None, Some(m)) => hooks::one_line(m, 60),
@@ -1435,10 +1475,12 @@ impl Agent {
             // Claude asks permission to show its own question: the question
             // is what you're being asked.
             "PermissionRequest" if tool == "AskUserQuestion" => {
+                self.blocked_tool = Some(tool);
                 self.activity = msg.detail.clone().unwrap_or_else(|| "has a question".into());
                 self.set_state(State::Blocked, focused)
             }
             "PermissionRequest" => {
+                self.blocked_tool = (!tool.is_empty()).then(|| tool.clone());
                 self.activity = format!("approve {}", described(&msg.detail));
                 self.set_state(State::Blocked, focused)
             }
@@ -1629,10 +1671,17 @@ impl Agent {
             };
             return self.set_state(State::Blocked, focused);
         }
+        // Hold screen-based disappearance heuristics only for the 2s resize
+        // redraw window so a closed dialog can never stay stuck in `Blocked`.
+        if self.blocked_resize.is_some_and(|t| now.duration_since(t) >= Duration::from_secs(2)) {
+            self.blocked_resize = None;
+        }
+        let resizing = self.blocked_resize.is_some();
+
         // Antigravity runs no hook for a tool you decline (1.5.9): the turn
         // ends there, its prompt gone and the screen still. One you allow
         // runs on, with its spinner and then its `PostToolUse`.
-        if self.kind == Kind::Antigravity && self.hooked && self.state == State::Blocked && self.pending_tool.is_some() && quiet > Duration::from_secs(2) && !self.screen_kind_prompt() {
+        if self.kind == Kind::Antigravity && self.hooked && self.state == State::Blocked && self.pending_tool.is_some() && quiet > Duration::from_secs(2) && !resizing && !self.screen_kind_prompt() {
             self.pending_tool = None;
             self.activity = "declined".into();
             return self.set_state(State::Idle, focused);
@@ -1640,15 +1689,11 @@ impl Agent {
         if self.kind.prompts_only_on_screen() {
             // The agent's prose ("would you like to…") can stay on screen
             // after the prompt goes: only its own prompt wording keeps it.
-            if self.hooked && self.state == State::Blocked && quiet > Duration::from_secs(2) && !self.screen_kind_prompt() {
+            if self.hooked && self.state == State::Blocked && quiet > Duration::from_secs(2) && !resizing && !self.screen_kind_prompt() {
                 self.activity = "working".into();
                 return self.set_state(State::Working, focused);
             }
         }
-
-        // Grok and Cursor ask only through their own prompt UI. Their prose
-        // ("would you like me to…?") at the end of a turn is not a prompt.
-        let screen_question = || if self.kind.prompts_only_on_screen() { self.screen_kind_prompt() } else { self.screen_needs_input() };
 
         if self.hooked {
             // `SessionStart` comes before the trust-this-folder dialog, and no
@@ -1659,7 +1704,7 @@ impl Agent {
                 && !self.turn_seen
                 && quiet > Duration::from_millis(800)
                 && self.state_since.elapsed() > Duration::from_secs(1)
-                && screen_question()
+                && self.screen_question()
             {
                 self.activity = "waiting for an answer".into();
                 return self.set_state(State::Blocked, focused);
@@ -1668,7 +1713,7 @@ impl Agent {
             // silence means the turn was interrupted without a Stop hook.
             // OpenCode reports an interrupted turn itself.
             if self.state == State::Working && quiet > Duration::from_secs(6) && self.kind != Kind::OpenCode {
-                if screen_question() {
+                if self.screen_question() {
                     self.activity = "waiting for an answer".into();
                     return self.set_state(State::Blocked, focused);
                 }
@@ -1683,7 +1728,7 @@ impl Agent {
                 return self.set_state(State::Idle, focused);
             }
             // OpenCode reports the answer, and redraws while it waits.
-            if self.state == State::Blocked && busy && self.kind != Kind::OpenCode && !screen_question() {
+            if self.state == State::Blocked && busy && self.kind != Kind::OpenCode && !resizing && !self.screen_question() {
                 return self.set_state(State::Working, focused);
             }
             // Denied / cancelled a prompt: no PostToolUse or Stop follows, and
@@ -1693,7 +1738,8 @@ impl Agent {
             if self.state == State::Blocked
                 && self.dismissed_at.is_some_and(|t| t > self.state_since && t.elapsed() > Duration::from_secs(2))
                 && quiet > Duration::from_secs(2)
-                && !screen_question()
+                && !resizing
+                && !self.screen_question()
             {
                 self.activity = "dismissed".into();
                 return self.set_state(State::Idle, focused);
@@ -1703,7 +1749,7 @@ impl Agent {
 
         match self.state {
             State::Working if !busy && quiet > Duration::from_millis(1500) => {
-                if screen_question() {
+                if self.screen_question() {
                     self.activity = "waiting for an answer".into();
                     self.set_state(State::Blocked, focused)
                 } else {
@@ -1719,13 +1765,13 @@ impl Agent {
                     }
                 }
             }
-            State::Blocked if busy && !screen_question() => {
+            State::Blocked if busy && !resizing && !self.screen_question() => {
                 self.activity = "working".into();
                 self.set_state(State::Working, focused)
             }
             // Unhooked agents only become blocked from what the screen shows,
             // so once the prompt is gone and output settles, they're not.
-            State::Blocked if quiet > Duration::from_secs(2) && !screen_question() => {
+            State::Blocked if quiet > Duration::from_secs(2) && !resizing && !self.screen_question() => {
                 self.activity = "idle".into();
                 self.set_state(State::Idle, focused)
             }
@@ -1742,7 +1788,7 @@ impl Agent {
                 self.set_state(State::Working, focused)
             }
             State::Idle | State::Done if quiet > Duration::from_millis(800) && self.kind.is_agent() => {
-                if self.state != State::Blocked && screen_question() && self.state_since.elapsed() > Duration::from_secs(1) {
+                if self.state != State::Blocked && self.screen_question() && self.state_since.elapsed() > Duration::from_secs(1) {
                     self.activity = "waiting for an answer".into();
                     self.set_state(State::Blocked, focused)
                 } else {
@@ -1765,6 +1811,14 @@ impl Agent {
     /// agent's prose is on screen too.
     fn screen_kind_prompt(&self) -> bool {
         self.screen_prompts().1
+    }
+
+    fn screen_question(&self) -> bool {
+        if self.kind.prompts_only_on_screen() { self.screen_kind_prompt() } else { self.screen_needs_input() }
+    }
+
+    fn screen_prompt_active(&self) -> bool {
+        if self.kind == Kind::Antigravity && self.hooked { self.screen_kind_prompt() } else { self.screen_question() }
     }
 
     fn screen_prompts(&self) -> (bool, bool) {
@@ -3018,6 +3072,30 @@ mod tests {
 
         a.on_hook(&claude("Stop", None, None), false);
         assert_eq!((a.state, a.activity.as_str()), (State::Done, "finished · 2 tools"));
+    }
+
+    #[test]
+    fn tool_hooks_keep_blocked_while_prompt_is_on_screen() {
+        let mut a = test_agent(Kind::Claude);
+        a.on_hook(&claude("UserPromptSubmit", None, None), false);
+        a.on_hook(&claude("PermissionRequest", Some("Bash"), Some("rm -rf dist")), false);
+        show(&a, "Do you want to proceed?\r\n1. Yes\r\n2. No\r\n");
+        redraw(&mut a);
+        assert_eq!((a.state, a.activity.as_str()), (State::Blocked, "approve Bash rm -rf dist"));
+
+        // A parallel tool finishing or starting while the prompt is still up
+        // must not clear Blocked or overwrite the prompt's activity.
+        a.on_hook(&claude("PostToolUse", Some("Read"), None), false);
+        assert_eq!((a.state, a.activity.as_str()), (State::Blocked, "approve Bash rm -rf dist"));
+        a.on_hook(&claude("PreToolUse", Some("Grep"), Some("foo")), false);
+        assert_eq!((a.state, a.activity.as_str()), (State::Blocked, "approve Bash rm -rf dist"));
+
+        // Once the prompt leaves the screen, PostToolUse clears Blocked normally.
+        show(&a, "\x1b[2J\x1b[HRunning command...\r\n");
+        redraw(&mut a);
+        a.on_hook(&claude("PostToolUse", Some("Bash"), None), false);
+        assert_eq!((a.state, a.activity.as_str()), (State::Working, "Bash ✓"));
+        a.shutdown();
     }
 
     #[test]
@@ -4622,6 +4700,125 @@ mod tests {
         a.heuristics(false);
         assert_eq!((a.state, a.activity.as_str()), (State::Idle, "interrupted"));
         a.shutdown();
+    }
+
+    #[test]
+    fn resize_does_not_drop_screen_detected_needs_you() {
+        let mut a = test_agent(Kind::Gemini);
+        show(&a, "Do you trust the files in this folder?\n\n● 1. Trust folder (demo)\n  2. Trust parent folder (work)\n  3. Don't trust\n");
+        a.on_output();
+        a.created = ago(Duration::from_secs(2));
+        a.last_output = ago(Duration::from_secs(1));
+        a.heuristics(false);
+        assert_eq!((a.state, a.activity.as_str()), (State::Blocked, "waiting for an answer"));
+
+        // Sitting quiet for a while, then resized: the redraw briefly clears or
+        // wraps the dialog while `last_output` is still old.
+        a.last_output = ago(Duration::from_secs(10));
+        a.resize(40, 12);
+        show(&a, "\x1b[2J\x1b[H");
+        a.on_output();
+        a.last_output = ago(Duration::from_secs(10));
+        assert_eq!(a.heuristics(false), None);
+        assert_eq!(a.state, State::Blocked, "immediate post-resize redraw must not drop needs-you");
+
+        // Slow redraw chunks while resizing must not flip it to working either.
+        a.burst.extend(std::iter::repeat_n(Instant::now(), 8));
+        a.last_output = Instant::now();
+        assert_eq!(a.heuristics(false), None);
+        assert_eq!(a.state, State::Blocked, "redraw burst must not drop needs-you");
+
+        // A chained resize during the 2s window keeps the hold active across a sweep.
+        a.burst.clear();
+        a.resize(60, 16);
+        assert!(a.blocked_resize.is_some());
+        a.last_output = ago(Duration::from_secs(4));
+        assert_eq!(a.heuristics(false), None);
+        assert_eq!(a.state, State::Blocked, "multi-step resize stays needs-you");
+
+        // Once the 2s resize window expires and the dialog is back on screen,
+        // it stays blocked and the hold expires.
+        a.resize(120, 35);
+        show(&a, "\x1b[2J\x1b[HDo you trust the files in this folder?\n\n● 1. Trust folder (demo)\n  2. Trust parent folder (work)\n  3. Don't trust\n");
+        a.on_output();
+        a.blocked_resize = Some(ago(Duration::from_secs(3)));
+        a.last_output = ago(Duration::from_secs(1));
+        assert_eq!(a.heuristics(false), None);
+        assert_eq!(a.state, State::Blocked);
+        assert!(a.blocked_resize.is_none(), "hold expires after the 2s resize window");
+
+        // Once the 2s resize window expires with no prompt on screen, needs-you
+        // clears instead of holding forever.
+        a.resize(40, 12);
+        show(&a, "\x1b[2J\x1b[H> \n");
+        a.on_output();
+        a.blocked_resize = Some(ago(Duration::from_secs(3)));
+        a.last_output = ago(Duration::from_secs(3));
+        a.heuristics(false);
+        assert_eq!((a.state, a.activity.as_str()), (State::Idle, "idle"), "expired resize hold must not stick needs-you");
+        a.shutdown();
+    }
+
+    #[test]
+    fn answer_followed_by_resize_does_not_stick_needs_you() {
+        // Unhooked Gemini: answered, prompt gone, then resized within 2s (e.g. alt+g).
+        let mut a = test_agent(Kind::Gemini);
+        show(&a, "Do you trust the files in this folder?\n\n● 1. Trust folder (demo)\n");
+        a.on_output();
+        a.created = ago(Duration::from_secs(2));
+        a.last_output = ago(Duration::from_secs(1));
+        a.heuristics(false);
+        assert_eq!(a.state, State::Blocked);
+
+        a.user_input(b"1\r".to_vec());
+        show(&a, "\x1b[2J\x1b[H> \n");
+        a.on_output();
+        // Resize happens during the 2s settle window while state is still Blocked.
+        a.resize(60, 20);
+        assert!(a.blocked_resize.is_none(), "resize with prompt already gone must not arm hold");
+        a.last_output = ago(Duration::from_secs(3));
+        a.heuristics(false);
+        assert_eq!((a.state, a.activity.as_str()), (State::Idle, "idle"));
+        a.shutdown();
+
+        // Even if a resize lands right after user_input before the screen clears,
+        // the 2s hold expires and does not hold needs-you forever.
+        let mut b = test_agent(Kind::Gemini);
+        show(&b, "Do you trust the files in this folder?\n\n● 1. Trust folder (demo)\n");
+        b.on_output();
+        b.created = ago(Duration::from_secs(2));
+        b.last_output = ago(Duration::from_secs(1));
+        b.heuristics(false);
+        assert_eq!(b.state, State::Blocked);
+
+        b.user_input(b"1\r".to_vec());
+        b.resize(60, 20);
+        assert!(b.blocked_resize.is_some());
+        show(&b, "\x1b[2J\x1b[H> \n");
+        b.on_output();
+        b.blocked_resize = Some(ago(Duration::from_secs(3)));
+        b.last_output = ago(Duration::from_secs(3));
+        b.heuristics(false);
+        assert_eq!((b.state, b.activity.as_str()), (State::Idle, "idle"));
+        b.shutdown();
+
+        // Hooked agent dismissed with Esc, then resized within 2s.
+        let mut c = test_agent(Kind::Claude);
+        c.on_hook(&claude("PermissionRequest", Some("Bash"), Some("rm -rf /tmp/x")), false);
+        show(&c, "Allow command?\n❯ 1. Yes\n");
+        c.on_output();
+        assert_eq!(c.state, State::Blocked);
+        c.state_since = ago(Duration::from_secs(10));
+        c.dismissed_at = Some(ago(Duration::from_secs(3)));
+        c.user_input(vec![0x1b]);
+        show(&c, "\x1b[2J\x1b[H> \n");
+        c.on_output();
+        c.resize(60, 20);
+        assert!(c.blocked_resize.is_none(), "dismissed prompt gone before resize must not arm hold");
+        c.last_output = ago(Duration::from_secs(3));
+        c.heuristics(false);
+        assert_eq!((c.state, c.activity.as_str()), (State::Idle, "dismissed"));
+        c.shutdown();
     }
 
     #[test]

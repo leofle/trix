@@ -68,7 +68,8 @@ pub enum ClientMsg {
 
 /// Session-level events, delivered to the server's main loop.
 pub enum SessionEvent {
-    Attach { id: u64, stream: UnixStream, cols: u16, rows: u16, cwd: PathBuf, spawn: Vec<String> },
+    /// `pid`: the attaching `trix`, from the kernel (`platform::peer_pid`).
+    Attach { id: u64, stream: UnixStream, cols: u16, rows: u16, cwd: PathBuf, spawn: Vec<String>, pid: Option<u32> },
     Resize(u64, u16, u16),
     View { id: u64, stream: UnixStream, cols: u16, rows: u16 },
     ViewResize(u64, u16, u16),
@@ -769,7 +770,8 @@ fn serve_client(id: u64, mut s: UnixStream, tx: Sender<AppEvent>) {
                 return;
             }
             let Ok(w) = s.try_clone() else { return };
-            if !send(SessionEvent::Attach { id, stream: w, cols, rows, cwd, spawn }) {
+            let pid = crate::platform::peer_pid(&s);
+            if !send(SessionEvent::Attach { id, stream: w, cols, rows, cwd, spawn, pid }) {
                 return;
             }
             let mut r = BufReader::new(s);
@@ -890,7 +892,9 @@ pub fn connect_to(session: &str) -> Option<UnixStream> {
 
 /// Start a detached server and wait for it to accept connections.
 pub fn start_server() -> anyhow::Result<UnixStream> {
-    let exe = std::env::current_exe()?;
+    // The server learns its own path from how it was started: hand it the one
+    // that outlives an upgrade.
+    let exe = crate::platform::trix_exe()?;
     let log = std::fs::OpenOptions::new().create(true).append(true).open(log_path())?;
     let mut cmd = Command::new(exe);
     // Not the environment of whatever started it (an agent, often): the

@@ -120,29 +120,43 @@ pub fn read_frame(r: &mut impl Read) -> io::Result<(u8, Vec<u8>)> {
 #[derive(Default)]
 pub struct Frames {
     buf: Vec<u8>,
+    /// Start of unread bytes in `buf`; compacted on `feed` rather than per frame.
+    pos: usize,
 }
 
 impl Frames {
     pub fn feed(&mut self, bytes: &[u8]) {
+        if self.pos == self.buf.len() {
+            self.buf.clear();
+            self.pos = 0;
+            if self.buf.capacity() > 256 << 10 {
+                self.buf.shrink_to(64 << 10);
+            }
+        } else if self.pos > 0 && (self.pos >= self.buf.len() / 2 || self.buf.len() + bytes.len() > self.buf.capacity()) {
+            self.buf.copy_within(self.pos.., 0);
+            self.buf.truncate(self.buf.len() - self.pos);
+            self.pos = 0;
+        }
         self.buf.extend_from_slice(bytes);
     }
 
     /// The next whole frame, if one has arrived.
-    pub fn next_frame(&mut self) -> io::Result<Option<(u8, Vec<u8>)>> {
-        if self.buf.len() < 5 {
+    pub fn next_frame(&mut self) -> io::Result<Option<(u8, &[u8])>> {
+        let unread = &self.buf[self.pos..];
+        if unread.len() < 5 {
             return Ok(None);
         }
-        let len = u32::from_le_bytes([self.buf[1], self.buf[2], self.buf[3], self.buf[4]]) as usize;
+        let len = u32::from_le_bytes([unread[1], unread[2], unread[3], unread[4]]) as usize;
         if len > MAX_FRAME {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "frame too large"));
         }
-        if self.buf.len() < 5 + len {
+        if unread.len() < 5 + len {
             return Ok(None);
         }
-        let kind = self.buf[0];
-        let payload = self.buf[5..5 + len].to_vec();
-        self.buf.drain(..5 + len);
-        Ok(Some((kind, payload)))
+        let start = self.pos;
+        let kind = self.buf[start];
+        self.pos = start + 5 + len;
+        Ok(Some((kind, &self.buf[start + 5..self.pos])))
     }
 }
 
@@ -1217,17 +1231,54 @@ pub(crate) mod tests {
         // One byte at a time: every split of a header and a payload.
         for b in &wire {
             f.feed(std::slice::from_ref(b));
-            while let Some(fr) = f.next_frame().unwrap() {
-                got.push(fr);
+            while let Some((k, p)) = f.next_frame().unwrap() {
+                got.push((k, p.to_vec()));
             }
         }
         assert_eq!(got, vec![(OUTPUT, b"first".to_vec()), (EXIT, b"0".to_vec()), (OUTPUT, vec![])]);
         // And all at once.
         f.feed(&wire);
-        assert_eq!(f.next_frame().unwrap(), Some((OUTPUT, b"first".to_vec())));
-        assert_eq!(f.next_frame().unwrap(), Some((EXIT, b"0".to_vec())));
-        assert_eq!(f.next_frame().unwrap(), Some((OUTPUT, vec![])));
+        assert_eq!(f.next_frame().unwrap(), Some((OUTPUT, b"first".as_slice())));
+        assert_eq!(f.next_frame().unwrap(), Some((EXIT, b"0".as_slice())));
+        assert_eq!(f.next_frame().unwrap(), Some((OUTPUT, b"".as_slice())));
         assert_eq!(f.next_frame().unwrap(), None);
+    }
+
+    #[test]
+    fn frames_compact_cursor_across_partial_reads_and_shrink_after_burst() {
+        let mut f = Frames::default();
+        let mut batch = Vec::new();
+        for i in 0..200u32 {
+            batch.extend(frame(OUTPUT, format!("line-{i}").as_bytes()));
+        }
+        // Leave a partial frame at the end of the first feed.
+        let tail = frame(OUTPUT, b"split-across-reads");
+        let cut = 9;
+        batch.extend_from_slice(&tail[..cut]);
+        f.feed(&batch);
+
+        let mut count = 0u32;
+        while let Some((k, p)) = f.next_frame().unwrap() {
+            assert_eq!(k, OUTPUT);
+            assert_eq!(p, format!("line-{count}").as_bytes());
+            count += 1;
+        }
+        assert_eq!(count, 200);
+        // Cursor advanced without shifting until the next feed.
+        assert!(f.pos > 0 && f.pos < f.buf.len());
+
+        // Feeding the rest compacts the small unread tail to 0 and finishes the split frame.
+        f.feed(&tail[cut..]);
+        assert_eq!(f.next_frame().unwrap(), Some((OUTPUT, b"split-across-reads".as_slice())));
+        assert_eq!(f.next_frame().unwrap(), None);
+
+        // After a large frame is consumed, the next feed releases excess capacity.
+        let big = frame(OUTPUT, &vec![b'x'; 512 << 10]);
+        f.feed(&big);
+        assert_eq!(f.next_frame().unwrap().map(|(k, p)| (k, p.len())), Some((OUTPUT, 512 << 10)));
+        f.feed(&frame(OUTPUT, b"small"));
+        assert!(f.buf.capacity() <= 128 << 10, "capacity stayed high: {}", f.buf.capacity());
+        assert_eq!(f.next_frame().unwrap(), Some((OUTPUT, b"small".as_slice())));
     }
 
     #[test]
@@ -1607,7 +1658,7 @@ pub(crate) mod tests {
                 Err(_) => {}
             }
             while let Some((k, p)) = frames.next_frame().unwrap() {
-                if want(k, &p) {
+                if want(k, p) {
                     return true;
                 }
             }

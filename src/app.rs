@@ -43,6 +43,8 @@ pub enum AppEvent {
     Clipboard(String),
     Hook(HookMsg),
     Git(u32, Option<String>, Option<(u32, u32, u32)>),
+    /// A desktop notification was clicked: the agent it was about, if any.
+    NotifyClicked(Option<u32>),
     /// A review's git step finished: the agent, the step, what came of it.
     Review(u32, crate::review::Op, crate::review::Outcome),
     /// An agent's context use changed (`None`: a fresh conversation, nothing yet).
@@ -317,7 +319,7 @@ pub enum Modal {
     Restore(usize),
     Help,
     /// alt+$: what each model cost in a month (this one, or one before).
-    Spend(crate::ledger::Ym),
+    Spend(SpendModal),
     Menu(Menu),
     /// alt+, or "settings" in the bottom bar.
     Settings(Settings),
@@ -325,6 +327,51 @@ pub enum Modal {
     Review(Box<crate::review::Review>),
     /// A new worktree's repository has a `.trix.toml` you haven't trusted.
     TrustSetup(Box<TrustAsk>),
+}
+
+/// alt+$: the month on screen, with historical months loaded once on open or
+/// navigation rather than read from disk on every frame.
+pub struct SpendModal {
+    pub ym: crate::ledger::Ym,
+    /// Loaded from disk for past months; `None` for the current month, which
+    /// reads `App::month` live as the usage watcher updates it.
+    pub month: Option<crate::ledger::Month>,
+    /// The month before `ym`, loaded once for the comparison line.
+    pub before: crate::ledger::Month,
+}
+
+impl SpendModal {
+    pub fn open(ym: crate::ledger::Ym, current: crate::ledger::Ym) -> SpendModal {
+        let dir = crate::ledger::dir();
+        SpendModal::open_in(&dir, ym, current)
+    }
+
+    pub fn open_in(dir: &Path, ym: crate::ledger::Ym, current: crate::ledger::Ym) -> SpendModal {
+        SpendModal {
+            ym,
+            month: (ym != current).then(|| crate::ledger::load(dir, ym)),
+            before: crate::ledger::load(dir, ym.prev()),
+        }
+    }
+
+    pub fn step_prev(&mut self, dir: &Path, current: crate::ledger::Ym) {
+        let prev = self.ym.prev();
+        let before = std::mem::take(&mut self.before);
+        self.ym = prev;
+        self.month = (prev != current).then_some(before);
+        self.before = crate::ledger::load(dir, prev.prev());
+    }
+
+    pub fn step_next(&mut self, dir: &Path, current: crate::ledger::Ym) {
+        if self.ym >= current {
+            return;
+        }
+        let next = self.ym.next();
+        let prev = self.month.take().unwrap_or_default();
+        self.ym = next;
+        self.before = prev;
+        self.month = (next != current).then(|| crate::ledger::load(dir, next));
+    }
 }
 
 /// One agent's menu: right-click it, or the menu key for the focused one.
@@ -558,6 +605,12 @@ pub struct App {
     /// so they outlive this server. The server turns it on; tests don't.
     pub holders: bool,
     pub term_focused: bool,
+    /// The attached `trix` process, whose terminal window a click on a
+    /// notification brings up. None while detached.
+    pub client_pid: Option<u32>,
+    /// Notifications waiting for a click, and what each is about, oldest
+    /// first. At most `MAX_NOTICES`.
+    notices: Vec<(About, crate::platform::Notice)>,
     next_id: u32,
     pub toast: Option<Toast>,
     pub hits: HitMap,
@@ -595,6 +648,10 @@ pub struct App {
     /// Saved workspace awaiting the human's restore / start-fresh answer.
     /// Kept in every save until then, so detaching first loses nothing.
     pub pending_restore: Option<Saved>,
+    /// Saved agents skipped during restore (folder missing or failed to start),
+    /// kept in snapshots so the next save doesn't forget them before their
+    /// folder comes back.
+    unrestored: Vec<SavedAgent>,
     /// While a close dialog is open: what its agents' worktrees came to.
     pub close_check: Option<CloseCheck>,
     next_check: u64,
@@ -686,6 +743,8 @@ impl App {
             exe,
             holders: false,
             term_focused: true,
+            client_pid: None,
+            notices: Vec::new(),
             next_id: 1,
             toast: None,
             hits: HitMap::default(),
@@ -714,6 +773,7 @@ impl App {
             codex_hint: false,
             out,
             pending_restore: state::load(),
+            unrestored: Vec::new(),
             close_check: None,
             next_check: 0,
             dialog_hidden: std::cell::Cell::new(false),
@@ -839,9 +899,7 @@ impl App {
         self.sidebar_icons = prefs.sidebar_icons;
         self.sidebar_compact = prefs.sidebar_compact;
         self.term_focused = true;
-        if let Some(a) = self.agents.get_mut(self.focus) {
-            a.unseen = false;
-        }
+        self.mark_seen(self.focus);
         self.last_title.clear();
         self.update_title();
         if self.pending_restore.is_some() && self.modal.is_none() {
@@ -850,6 +908,7 @@ impl App {
                 crate::config::Restore::Always => self.restore_saved(),
                 crate::config::Restore::Never => {
                     self.pending_restore = None;
+                    self.unrestored.clear();
                     self.release_unheld_ports();
                     self.toast("starting fresh, as your settings say", ToastKind::Info);
                 }
@@ -860,6 +919,12 @@ impl App {
 
     // ───────────────────────────── restore ─────────────────────────────
 
+    /// Saved agents not open yet: either awaiting the restore prompt or
+    /// skipped / failed during restore.
+    pub fn saved_unopened(&self) -> impl Iterator<Item = &SavedAgent> {
+        self.pending_restore.iter().flat_map(|p| p.agents.iter()).chain(self.unrestored.iter())
+    }
+
     /// What a new server would need to rebuild this workspace.
     fn snapshot(&self) -> Saved {
         let mut agents = self.open_agents();
@@ -869,6 +934,11 @@ impl App {
         if let Some(p) = &self.pending_restore {
             agents.extend(p.agents.iter().cloned());
             grid |= p.grid;
+        }
+        for u in &self.unrestored {
+            if !agents.iter().any(|a| a.name == u.name && a.cwd == u.cwd) {
+                agents.push(u.clone());
+            }
         }
         Saved { grid, ..Saved::new(focus, agents) }
     }
@@ -954,9 +1024,11 @@ impl App {
         for (i, s) in saved.agents.into_iter().enumerate() {
             let Some(kind) = Kind::from_label(&s.kind) else { continue };
             if !s.cwd.is_dir() {
-                skipped.push(s.name);
+                skipped.push(s.name.clone());
+                self.unrestored.push(s);
                 continue;
             }
+            let orig = s.clone();
             let pinned = s.pinned;
             let family = s.family.clone();
             let inherited: crate::usage::Spend = s.inherited.into_iter().collect();
@@ -987,10 +1059,10 @@ impl App {
             } else {
                 jobs.push((clone_spec(&spec), spec));
             }
-            notes.push((i, pinned, parked, resumes, inherited, family));
+            notes.push((i, pinned, parked, resumes, inherited, family, orig));
         }
         let started = self.start_all(jobs);
-        for ((i, pinned, parked, resumes, inherited, family), res) in notes.into_iter().zip(started) {
+        for ((i, pinned, parked, resumes, inherited, family, orig), res) in notes.into_iter().zip(started) {
             match res {
                 Ok(id) => {
                     restored += 1;
@@ -1013,7 +1085,10 @@ impl App {
                         focus = Some(at);
                     }
                 }
-                Err(e) => self.toast(format!("could not restore: {e}"), ToastKind::Bad),
+                Err(e) => {
+                    self.unrestored.push(orig);
+                    self.toast(format!("could not restore: {e}"), ToastKind::Bad);
+                }
             }
         }
         if let Some(f) = focus {
@@ -1051,7 +1126,11 @@ impl App {
         if self.holders_unseen() {
             return;
         }
-        let open = self.agents.iter().map(|a| self.specs.get(&a.id).map_or(a.cwd.clone(), |s| s.cwd.clone()));
+        let open = self
+            .agents
+            .iter()
+            .map(|a| self.specs.get(&a.id).map_or(a.cwd.clone(), |s| s.cwd.clone()))
+            .chain(self.unrestored.iter().map(|s| s.cwd.clone()));
         crate::worktree::keep_only(open.collect::<Vec<_>>());
     }
 
@@ -1067,6 +1146,9 @@ impl App {
     /// Nobody is looking any more: every state change becomes a notification.
     pub fn on_detach(&mut self) {
         self.clock.detached(std::time::SystemTime::now());
+        // Gone (alt+d, or the terminal closed): a click must not raise a
+        // window by a pid that may be someone else's by now.
+        self.client_pid = None;
         self.term_focused = false;
         self.drag = None;
         self.modal = None;
@@ -1132,7 +1214,7 @@ impl App {
             let name = format!("{:<w$}", crate::hooks::printable(&a.name));
             out.push_str(&format!(
                 "{:>2} {mark} {name}  {:<8}  {:<9} {:>6}  {}  {}\n",
-                i + 1,
+                self.agent_number(i),
                 a.kind.label(),
                 a.state.label(),
                 since,
@@ -1191,14 +1273,15 @@ impl App {
     fn check_budgets(&mut self) -> Option<String> {
         let (total, each) = self.budget_levels();
         let c = self.config.cost.clone();
-        let mut alerts: Vec<(String, bool)> = Vec::new();
+        // What to say, whether it's over, and what it's about.
+        let mut alerts: Vec<(String, bool, About)> = Vec::new();
         if total > self.budget_level
             && let Some(b) = c.budget
         {
             let spent = crate::cost::usd(self.cost_of(&self.totals()).usd);
             alerts.push(match total {
-                2 => (format!("over budget: {spent} spent, the budget is {}", crate::cost::usd(b)), true),
-                _ => (format!("{spent} spent, {}% of the {} budget", c.warn_at, crate::cost::usd(b)), false),
+                2 => (format!("over budget: {spent} spent, the budget is {}", crate::cost::usd(b)), true, About::Budget),
+                _ => (format!("{spent} spent, {}% of the {} budget", c.warn_at, crate::cost::usd(b)), false, About::Budget),
             });
         }
         self.budget_level = total;
@@ -1208,8 +1291,8 @@ impl App {
         {
             let spent = crate::cost::usd(self.month_cost().1.usd);
             alerts.push(match month {
-                2 => (format!("over the monthly budget: {spent} spent this month, the budget is {}", crate::cost::usd(b)), true),
-                _ => (format!("{spent} spent this month, {}% of the {} monthly budget", c.warn_at, crate::cost::usd(b)), false),
+                2 => (format!("over the monthly budget: {spent} spent this month, the budget is {}", crate::cost::usd(b)), true, About::MonthlyBudget),
+                _ => (format!("{spent} spent this month, {}% of the {} monthly budget", c.warn_at, crate::cost::usd(b)), false, About::MonthlyBudget),
             });
         }
         self.month_level = month;
@@ -1220,19 +1303,19 @@ impl App {
             {
                 let spent = crate::cost::usd(self.cost_of(&a.spend).usd);
                 alerts.push(match level {
-                    2 => (format!("{} is over its budget: {spent} of {}", a.name, crate::cost::usd(b)), true),
-                    _ => (format!("{} has spent {spent}, {}% of its {} budget", a.name, c.warn_at, crate::cost::usd(b)), false),
+                    2 => (format!("{} is over its budget: {spent} of {}", a.name, crate::cost::usd(b)), true, About::Agent(a.id)),
+                    _ => (format!("{} has spent {spent}, {}% of its {} budget", a.name, c.warn_at, crate::cost::usd(b)), false, About::Agent(a.id)),
                 });
             }
             self.agents[i].budget_level = level;
         }
         // The one that matters most goes last, so it's the toast that stays.
-        alerts.sort_by_key(|(_, over)| *over);
+        alerts.sort_by_key(|(_, over, _)| *over);
         let mut said = None;
-        for (text, over) in alerts {
+        for (text, over, about) in alerts {
             self.toast(text.clone(), if over { ToastKind::Bad } else { ToastKind::Info });
             if over {
-                self.budget_alert(&text);
+                self.budget_alert(&text, about);
             }
             said = Some(text);
         }
@@ -1241,13 +1324,15 @@ impl App {
 
     /// Over a budget: a desktop notification and the bell, as the
     /// notification settings have them.
-    fn budget_alert(&mut self, body: &str) {
+    /// `about`: whose budget. An agent's own is the pane a click opens.
+    fn budget_alert(&mut self, body: &str, about: About) {
         let title = if crate::session::is_default() { "trix: over budget".to_string() } else { format!("trix: over budget · {}", crate::session::name()) };
-        let n = &self.config.notify;
-        if n.desktop && !cfg!(test) {
-            desktop_notify(&title, body, true);
+        let (desktop, bell) = (self.config.notify.desktop, self.config.notify.bell);
+        if desktop && !cfg!(test) {
+            let notice = desktop_notify(&title, body, true, self.on_click(about.agent()));
+            self.keep_notice(about, notice);
         }
-        if n.bell && !self.term_focused {
+        if bell && !self.term_focused {
             self.out.send_all(b"\x07");
         }
     }
@@ -1258,6 +1343,26 @@ impl App {
 
     fn index_of(&self, id: u32) -> Option<usize> {
         self.agents.iter().position(|a| a.id == id)
+    }
+
+    /// The number bound to `self.agents[i]` (`alt+1..9` and `trix ls`), kept
+    /// across reorders. Falls back to `i + 1` when unset (e.g. in unit tests
+    /// that push an agent directly).
+    pub fn agent_number(&self, i: usize) -> usize {
+        let n = self.agents[i].number;
+        if n > 0 { n } else { i + 1 }
+    }
+
+    /// Lowest positive number not currently bound to any open agent.
+    fn next_number(&self) -> usize {
+        (1..).find(|&n| !(0..self.agents.len()).any(|i| self.agent_number(i) == n)).unwrap()
+    }
+
+    /// Focus the agent bound to `number` (`alt+1..9`), wherever it is in the list.
+    pub fn focus_number(&mut self, number: usize) {
+        if let Some(i) = (0..self.agents.len()).find(|&i| self.agent_number(i) == number) {
+            self.set_focus(i);
+        }
     }
 
     /// What an agent's menu offers, in order. Nothing once it's gone. The
@@ -1520,7 +1625,7 @@ impl App {
                 continue;
             }
             let here = self.agents.iter().filter(|o| !ids.contains(&o.id)).filter(|o| self.specs.get(&o.id).is_some_and(|s| inside(&s.cwd, &tree)) || inside(&o.live_cwd(), &tree)).map(|o| o.name.clone()).collect();
-            let offered = self.pending_restore.iter().flat_map(|p| &p.agents).filter(|s| inside(&s.cwd, &tree)).map(|s| s.name.clone()).collect();
+            let offered = self.saved_unopened().filter(|s| inside(&s.cwd, &tree)).map(|s| s.name.clone()).collect();
             out.push(Left { tree, here, offered });
         }
         out
@@ -1856,7 +1961,9 @@ impl App {
         let mut ids = Vec::with_capacity(planned.len());
         for (plan, launched) in planned.into_iter().zip(launched) {
             ids.push(plan.and_then(|(id, p, keep)| {
-                self.agents.push(p.finish(launched)?);
+                let mut agent = p.finish(launched)?;
+                agent.number = self.next_number();
+                self.agents.push(agent);
                 self.specs.insert(id, keep);
                 Ok(id)
             }));
@@ -1932,14 +2039,31 @@ impl App {
             }
         }
         found.sort_by_key(|(id, m, _)| (m.pos, *id));
+        // Reserve saved bound numbers before handing out new ones so an older
+        // holder (`number == 0`) earlier in `pos` order cannot steal a later
+        // holder's saved number.
+        let mut used: std::collections::HashSet<usize> = (0..self.agents.len()).map(|i| self.agent_number(i)).collect();
+        let mut assigned = Vec::with_capacity(found.len());
+        for (_, meta, _) in &found {
+            if meta.number > 0 && used.insert(meta.number) {
+                assigned.push(Some(meta.number));
+            } else {
+                assigned.push(None);
+            }
+        }
         let mut focus = None;
         let n = found.len();
-        for (id, meta, r) in found {
+        for ((id, meta, r), saved_num) in found.into_iter().zip(assigned) {
             // Notes from a newer trix, or none: still a terminal worth having.
             let kind = Kind::from_label(&meta.kind).unwrap_or(Kind::Custom);
             let base = if meta.name.is_empty() { kind.label() } else { meta.name.as_str() };
             let name = self.unique_name(base);
-            let agent = Agent::reattach_replayed(kind, name, &meta, *r);
+            let mut agent = Agent::reattach_replayed(kind, name, &meta, *r);
+            agent.number = saved_num.unwrap_or_else(|| {
+                let num = (1..).find(|n| !used.contains(n)).unwrap();
+                used.insert(num);
+                num
+            });
             // A setup that hadn't finished comes back with what it was for.
             let setup = meta.pending_setup().cloned();
             let prompt = setup.as_ref().and(meta.first_prompt.clone());
@@ -2004,26 +2128,38 @@ impl App {
         let kind = f.kind;
         // A relative path starts where the form opened, as its completions do.
         let mut cwd = f.folders.resolve(&f.dir.text);
-        let chosen = cwd.clone();
+        let mut chosen = cwd.clone();
         if f.dir.text.trim().is_empty() {
             f.error = Some("folder not found: ".into());
             return;
         }
         if !cwd.is_dir() {
-            // A file there can't become a folder: say so, offer nothing.
-            if cwd.exists() {
+            // A file (or broken symlink) there can't become a folder: say so, offer nothing.
+            if cwd.symlink_metadata().is_ok() {
                 f.error = Some(format!("not a folder: {}", f.dir.text));
                 return;
             }
-            if f.create.as_ref() != Some(&cwd) {
-                f.error = Some(format!("folder not found: {} · enter again to create it", f.dir.text));
-                f.create = Some(cwd);
-                return;
-            }
-            f.create = None;
-            if let Err(e) = std::fs::create_dir_all(&cwd) {
-                f.error = Some(format!("could not create {}: {e}", f.dir.text));
-                return;
+            if f.worktree {
+                // Editing Folder from `<repo>/.trix/worktrees/<old>` to `<repo>/.trix/worktrees/<new>`
+                // means creating that worktree in `<repo>`, not an empty plain folder there first.
+                if let Some(repo) = worktree_repo(&cwd) {
+                    cwd = repo.clone();
+                    chosen = repo;
+                } else {
+                    f.error = Some(format!("folder not found: {} — worktree needs an existing git repository", f.dir.text));
+                    return;
+                }
+            } else {
+                if f.create.as_ref() != Some(&cwd) {
+                    f.error = Some(format!("folder not found: {} · enter again to create it", f.dir.text));
+                    f.create = Some(cwd);
+                    return;
+                }
+                f.create = None;
+                if let Err(e) = std::fs::create_dir_all(&cwd) {
+                    f.error = Some(format!("could not create {}: {e}", f.dir.text));
+                    return;
+                }
             }
         }
         if kind == Kind::Custom && f.args.text.trim().is_empty() {
@@ -2166,8 +2302,10 @@ impl App {
         let id = self.next_id;
         self.next_id += 1;
         let size = self.agents[idx].size;
+        let number = self.agents[idx].number;
         match Agent::spawn_in(id, clone_spec(&spec), size, self.tx.clone(), &self.socket, &self.integrations, &self.exe, self.holders) {
-            Ok(a) => {
+            Ok(mut a) => {
+                a.number = number;
                 self.agents[idx].shutdown();
                 self.agents[idx] = a;
                 if let Some(s) = self.selected.iter_mut().find(|s| **s == old_id) {
@@ -2351,6 +2489,8 @@ impl App {
             }
             self.specs.remove(&id);
             self.parked.remove(&id);
+            // Nothing left for a click on its notifications to show.
+            self.withdraw_notices(|x| x == About::Agent(id));
             let was_focused = i == self.focus;
             if i < self.focus {
                 // Everything after it moved up one: stay on the same agent.
@@ -2360,8 +2500,9 @@ impl App {
             }
             // The next agent slid into the focused slot: it is the one being
             // looked at now, so it is seen, and may want to know it has focus.
-            if was_focused && let Some(next) = self.agents.get_mut(self.focus) {
-                next.unseen = false;
+            if was_focused && self.focus < self.agents.len() {
+                self.mark_seen(self.focus);
+                let next = &self.agents[self.focus];
                 if next.term.lock().mode().contains(TermMode::FOCUS_IN_OUT) {
                     next.write(&b"\x1b[I"[..]);
                 }
@@ -2437,11 +2578,90 @@ impl App {
             }
         }
         self.focus = idx;
-        self.agents[idx].unseen = false;
+        self.mark_seen(idx);
         // The grid shows the selection: an agent outside it is seen alone.
         if self.view == View::Grid && self.grid_slot(idx).is_none() {
             self.view = View::Focus;
         }
+        self.dirty = true;
+    }
+
+    /// What a click on a notification about agent `id` (or about the
+    /// workspace) sends back.
+    fn on_click(&self, id: Option<u32>) -> Option<Box<dyn FnOnce() + Send>> {
+        let tx = self.tx.clone();
+        Some(Box::new(move || {
+            let _ = tx.send(AppEvent::NotifyClicked(id));
+        }))
+    }
+
+    /// Keep a notification about `about` that waits for its click. The one
+    /// before it about the same agent is withdrawn: its news is old.
+    fn keep_notice(&mut self, about: About, notice: Option<crate::platform::Notice>) {
+        let Some(notice) = notice else { return };
+        self.withdraw_notices(|a| a == about);
+        self.notices.push((about, notice));
+        while self.notices.len() > MAX_NOTICES {
+            self.notices.remove(0).1.withdraw();
+        }
+    }
+
+    /// Stop waiting for clicks on the notifications whose agent `which`
+    /// picks, and forget those already clicked or closed.
+    fn withdraw_notices(&mut self, which: impl Fn(About) -> bool) {
+        self.notices.retain(|(about, n)| {
+            if which(*about) {
+                n.withdraw();
+            }
+            n.waiting()
+        });
+    }
+
+    /// The agent at `idx` has been seen: it's no longer news, and its
+    /// notifications have nothing left to show. Every way an agent gets
+    /// seen goes through here.
+    fn mark_seen(&mut self, idx: usize) {
+        let Some(a) = self.agents.get_mut(idx) else { return };
+        a.unseen = false;
+        let id = a.id;
+        self.withdraw_notices(|x| x == About::Agent(id));
+    }
+
+    /// Stop waiting for every click: the workspace is going away.
+    pub fn withdraw_all_notices(&mut self) {
+        self.withdraw_notices(|_| true);
+    }
+
+    /// A notification was clicked: show the agent it was about, and bring
+    /// the terminal trix is attached in to the front, on its workspace.
+    /// Detached, the agent is still the one the next attach shows.
+    fn notify_clicked(&mut self, id: Option<u32>) {
+        if let Some(i) = id.and_then(|id| self.index_of(id)) {
+            self.close_view_modal();
+            self.set_focus(i);
+        }
+        if let Some(pid) = self.client_pid {
+            let own = crate::platform::OwnTitle { exact: self.last_title.clone(), session: (!crate::session::is_default()).then(|| crate::session::name().to_string()) };
+            let _ = std::thread::Builder::new().name("trix-raise".into()).spawn(move || crate::platform::raise_window(pid, &own));
+        }
+    }
+
+    /// Close a modal that only shows something, so the agent a click went to
+    /// isn't hidden behind it. One you're typing into or answering stays,
+    /// and so does a review with notes not sent yet, or a git step under way.
+    fn close_view_modal(&mut self) {
+        let close = match &self.modal {
+            Some(Modal::Help | Modal::Spend(_) | Modal::Menu(_) | Modal::Search(_) | Modal::Settings(_)) => true,
+            Some(Modal::Review(r)) => r.notes.is_empty() && r.busy.is_none() && matches!(r.mode, crate::review::Mode::Browse),
+            _ => false,
+        };
+        if !close {
+            return;
+        }
+        if matches!(self.modal, Some(Modal::Settings(_))) {
+            self.untry_theme();
+        }
+        self.modal = None;
         self.dirty = true;
     }
 
@@ -2485,12 +2705,11 @@ impl App {
             AppEvent::Resize => self.dirty = true,
             AppEvent::FocusGained => {
                 self.term_focused = true;
-                if let Some(a) = self.agents.get_mut(self.focus) {
-                    a.unseen = false;
-                }
+                self.mark_seen(self.focus);
                 self.dirty = true;
             }
             AppEvent::FocusLost => self.term_focused = false,
+            AppEvent::NotifyClicked(id) => self.notify_clicked(id),
             AppEvent::Output(id) => {
                 if let Some(i) = self.index_of(id) {
                     self.agents[i].on_output();
@@ -2568,6 +2787,8 @@ impl App {
                     if let Some(prev) = self.agents[i].on_hook(&msg, focused) {
                         self.transitioned(i, prev);
                     }
+                    // Needing you may have moved it up the list.
+                    let i = self.index_of(msg.agent).unwrap_or(i);
                     // A finished turn through `notify` but never a lifecycle
                     // hook: Codex has them, they just aren't trusted yet.
                     if msg.event == "agent-turn-complete" && !self.agents[i].hooked && !self.codex_hint {
@@ -2588,6 +2809,16 @@ impl App {
                 // A new month starts its budget over.
                 if ym != self.month.0 {
                     self.month_level = 0;
+                    // If the Spend modal was viewing the month that just ended,
+                    // freeze its data on the modal so it keeps showing it.
+                    let prev_ym = self.month.0;
+                    let prev_month = std::mem::take(&mut self.month.1);
+                    if let Some(Modal::Spend(s)) = &mut self.modal
+                        && s.ym == prev_ym
+                        && s.month.is_none()
+                    {
+                        s.month = Some(prev_month);
+                    }
                 }
                 self.month = (ym, month);
                 let _ = self.check_budgets();
@@ -2669,7 +2900,33 @@ impl App {
         }
     }
 
+    /// Agent `i` has just come to need you (`State::Blocked`): it goes to the
+    /// top of the list, the first place after the pinned agents, as
+    /// `toggle_pin` moves one. A pinned one stays where it is. It stays where
+    /// it went once answered. Everything else that holds an agent keeps it by
+    /// id; the focus is an index, so it's set again to the same agent, never
+    /// through `set_focus`: typing goes on into the agent it went into, which
+    /// isn't marked seen by this. Where agent `i` is now.
+    fn needs_you_to_top(&mut self, i: usize) -> usize {
+        let pinned = self.agents.iter().filter(|a| a.pinned).count();
+        if self.agents[i].pinned || i <= pinned {
+            return i;
+        }
+        let focused = self.agents.get(self.focus).map(|a| a.id);
+        let a = self.agents.remove(i);
+        self.agents.insert(pinned, a);
+        if let Some(f) = focused.and_then(|f| self.index_of(f)) {
+            self.focus = f;
+        }
+        self.dirty = true;
+        pinned
+    }
+
     fn transitioned(&mut self, i: usize, prev: State) {
+        // Only needing you to go on moves an agent: not finishing, being
+        // unseen or over a budget. Staying blocked doesn't move it again.
+        let i = if self.agents[i].state == State::Blocked && prev != State::Blocked { self.needs_you_to_top(i) } else { i };
+        let num = self.agent_number(i);
         let a = &self.agents[i];
         let looking = i == self.focus && self.term_focused;
         let needs_you = a.state == State::Blocked;
@@ -2686,15 +2943,14 @@ impl App {
         let title = if crate::session::is_default() { title } else { format!("{title} · {}", crate::session::name()) };
         let n = &self.config.notify;
         let wanted = if needs_you { n.needs_you } else { n.done };
-        if wanted && n.desktop {
-            desktop_notify(&title, &body, urgent);
-        }
+        let id = a.id;
+        let notice = (wanted && n.desktop).then(|| desktop_notify(&title, &body, urgent, self.on_click(Some(id)))).flatten();
         let command = n.command.clone().filter(|_| wanted);
         let bell = wanted && n.bell && !self.term_focused;
         let sound = &self.config.sound;
         let tone = if needs_you { sound.needs_you.clone() } else { sound.done.clone() };
         let tone = tone.filter_muted(sound.muted(a.kind.label(), &a.name));
-        let event = command.as_ref().map(|_| crate::events::agent_event("state", a, i + 1, Some(prev)).to_string());
+        let event = command.as_ref().map(|_| crate::events::agent_event("state", a, num, Some(prev)).to_string());
         let agent = a.name.clone();
 
         if let (Some(argv), Some(event)) = (command, event) {
@@ -2722,6 +2978,7 @@ impl App {
             // Bell → compositor urgency hint on the terminal window.
             self.out.send_all(b"\x07");
         }
+        self.keep_notice(About::Agent(id), notice);
     }
 
     fn update_title(&mut self) {
@@ -2744,7 +3001,7 @@ impl App {
     fn run(&mut self, action: Action, n: usize) {
         match action {
             Action::New => self.open_new(),
-            Action::Jump => self.set_focus(n),
+            Action::Jump => self.focus_number(n + 1),
             Action::Next | Action::Prev => self.step_focus(action == Action::Next),
             Action::Attention => self.next_attention(),
             Action::Grid => {
@@ -2823,7 +3080,10 @@ impl App {
             }
             Action::Detach => self.detach = true,
             Action::Help => self.modal = Some(Modal::Help),
-            Action::Spend => self.modal = Some(Modal::Spend(crate::ledger::Ym::now())),
+            Action::Spend => {
+                let now = crate::ledger::Ym::now();
+                self.modal = Some(Modal::Spend(SpendModal::open(now, now)));
+            }
             Action::Settings => self.open_settings(),
             Action::Quit => {
                 if self.agents.iter().any(|a| a.state != State::Exited) {
@@ -3391,10 +3651,10 @@ impl App {
             // Handled above.
             Modal::Menu(_) | Modal::Settings(_) | Modal::Review(_) => {}
             Modal::Help => self.modal = None,
-            &mut Modal::Spend(ym) => match k.code {
-                KeyCode::Left | KeyCode::Char('h') => self.modal = Some(Modal::Spend(ym.prev())),
+            Modal::Spend(s) => match k.code {
+                KeyCode::Left | KeyCode::Char('h') => s.step_prev(&crate::ledger::dir(), crate::ledger::Ym::now()),
                 // Not past this month: there's nothing there yet.
-                KeyCode::Right | KeyCode::Char('l') => self.modal = Some(Modal::Spend(if ym < crate::ledger::Ym::now() { ym.next() } else { ym })),
+                KeyCode::Right | KeyCode::Char('l') => s.step_next(&crate::ledger::dir(), crate::ledger::Ym::now()),
                 _ => self.modal = None,
             },
             Modal::Search(s) => {
@@ -3446,6 +3706,7 @@ impl App {
                     Some(1) => {
                         self.modal = None;
                         self.pending_restore = None;
+                        self.unrestored.clear();
                         self.release_unheld_ports();
                         self.toast("starting fresh", ToastKind::Info);
                     }
@@ -3933,7 +4194,7 @@ impl App {
         let tree = git(&dir, &["rev-parse", "--show-toplevel"]).map_or_else(|| dir.clone(), PathBuf::from);
         let here = self.others_in(&tree, id);
         // What this session's unanswered restore offer would bring back here.
-        let offered: Vec<String> = self.pending_restore.iter().flat_map(|p| &p.agents).filter(|a| a.cwd.starts_with(&tree) || a.cwd.canonicalize().is_ok_and(|c| c.starts_with(&tree))).map(|a| a.name.clone()).collect();
+        let offered: Vec<String> = self.saved_unopened().filter(|a| a.cwd.starts_with(&tree) || a.cwd.canonicalize().is_ok_and(|c| c.starts_with(&tree))).map(|a| a.name.clone()).collect();
         let users = crate::worktree::users(&tree, &here, &offered);
         if !users.is_empty() {
             if let Some(Modal::Review(r)) = &mut self.modal {
@@ -4175,6 +4436,8 @@ impl App {
     /// outlive it. Holders are told to stop theirs, and waited for: they
     /// stop their program the same way, then end.
     pub fn shutdown_all(&mut self) {
+        // No notify-send left waiting on a click after `trix kill`.
+        self.withdraw_all_notices();
         let pids: Vec<u32> = self.agents.iter().filter(|a| a.hang_up() && a.holder.is_none()).map(|a| a.pid).collect();
         let held: Vec<(u32, u32)> = self.agents.iter().filter_map(|a| a.holder.map(|h| (h, a.pid))).collect();
         crate::platform::stop(&pids, crate::agent::STOP_GRACE);
@@ -4424,6 +4687,14 @@ fn worktree_path(root: &Path, name: &str) -> PathBuf {
     root.join(".trix/worktrees").join(worktree_name(name))
 }
 
+/// The checkout a planned trix worktree path (`<repo>/.trix/worktrees/<name>`)
+/// belongs to, when `<repo>` exists on disk.
+fn worktree_repo(path: &Path) -> Option<PathBuf> {
+    let dir = path.parent().filter(|p| p.ends_with(".trix/worktrees"))?;
+    let repo = dir.parent()?.parent()?;
+    repo.is_dir().then(|| repo.to_path_buf())
+}
+
 /// Create `<repo>/.trix/worktrees/<name>` on branch `trix/<name>`. The flag
 /// is true when an existing worktree (e.g. from an earlier session) was reused.
 /// Why the worktree at `path` (on `branch`) can't be reused for a new
@@ -4441,6 +4712,20 @@ pub fn make_worktree(dir: &Path, name: &str) -> anyhow::Result<(PathBuf, String,
     make_worktree_at(dir, name, None)
 }
 
+/// True only when `path` is a live linked git worktree whose toplevel is
+/// `path` itself — not a plain leftover folder (where git would walk up to
+/// the main checkout) and not a folder with a broken `.git` file.
+fn is_git_worktree(path: &Path) -> bool {
+    if !path.join(".git").is_file() {
+        return false;
+    }
+    let Some(top) = git(path, &["rev-parse", "--show-toplevel"]) else {
+        return false;
+    };
+    let top = Path::new(&top);
+    top == path || matches!((top.canonicalize(), path.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
 /// `make_worktree`, a new branch starting at `base` (a commit) rather than
 /// the main checkout's HEAD.
 fn make_worktree_at(dir: &Path, name: &str, base: Option<&str>) -> anyhow::Result<(PathBuf, String, bool)> {
@@ -4455,7 +4740,10 @@ fn make_worktree_at(dir: &Path, name: &str, base: Option<&str>) -> anyhow::Resul
     let name = &worktree_name(name);
     let branch = format!("trix/{name}");
     if path.exists() {
-        return Ok((path, branch, true));
+        if is_git_worktree(&path) {
+            return Ok((path, branch, true));
+        }
+        anyhow::bail!("worktree: {} exists but is not a git worktree — remove it or pick another name", path.display());
     }
     let has_branch = git(&root, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).is_some();
     let p = path.display().to_string();
@@ -4583,7 +4871,7 @@ fn spawn_git_watcher(targets: Arc<Mutex<GitTargets>>, tx: Sender<AppEvent>) {
                             let branch = git(dir, &["branch", "--show-current"])
                                 .filter(|b| !b.is_empty())
                                 .or_else(|| git(dir, &["rev-parse", "--short", "HEAD"]));
-                            let diff = branch.as_ref().and_then(|_| Some(parse_shortstat(&git(dir, DIFF_STAT)?)));
+                            let diff = branch.as_ref().and_then(|_| diff_of(dir));
                             (branch, diff)
                         })
                         .clone();
@@ -4604,9 +4892,38 @@ fn spawn_git_watcher(targets: Arc<Mutex<GitTargets>>, tx: Sender<AppEvent>) {
 /// too), but read-only. `git diff` rewrites the index whenever files were
 /// touched, so every few seconds it would hold `index.lock`, and an agent's
 /// own `git add` or `git commit` landing then fails with "index.lock: File
-/// exists". `GIT_OPTIONAL_LOCKS=0` doesn't stop it (git 2.56); plumbing
-/// never writes the index.
-const DIFF_STAT: &[&str] = &["diff-index", "-M", "--shortstat", "HEAD"];
+/// exists". `GIT_OPTIONAL_LOCKS=0` doesn't stop `git diff` (git 2.56); plumbing
+/// never writes the index of its own repository. But it runs `git status` in
+/// each submodule, which refreshes the submodule's index unless told not to:
+/// hence the flag, which sets that variable for what it runs.
+const DIFF_STAT: &[&str] = &["--no-optional-locks", "diff-index", "-M", "--shortstat", "HEAD"];
+
+/// The files git doesn't track yet, which `DIFF_STAT` never counts though the
+/// review shows them. Read-only too.
+const UNTRACKED: &[&str] = &["ls-files", "--others", "--exclude-standard", "-z"];
+
+/// How much of the untracked files is read for their lines on each look (it
+/// comes every few seconds); past that they're counted, not read.
+const UNTRACKED_READ: u64 = 4 << 20;
+
+/// What an agent's card shows for the repository `dir` is in: files changed,
+/// lines added, lines removed, against HEAD, untracked files as the review
+/// has them. With no HEAD yet (a fresh repository), only untracked files.
+fn diff_of(dir: &Path) -> Option<(u32, u32, u32)> {
+    let top = PathBuf::from(git(dir, &["rev-parse", "--show-toplevel"])?);
+    let (mut files, mut added, removed) = git(&top, DIFF_STAT).map(|s| parse_shortstat(&s)).unwrap_or_default();
+    let mut budget = UNTRACKED_READ;
+    for path in git(&top, UNTRACKED)?.split('\0').filter(|p| !p.is_empty()) {
+        files += 1;
+        let full = top.join(path);
+        let len = std::fs::metadata(&full).map_or(0, |m| m.len());
+        if len <= budget {
+            budget -= len;
+            added += crate::review::untracked_added(&full);
+        }
+    }
+    Some((files, added, removed))
+}
 
 fn parse_shortstat(s: &str) -> (u32, u32, u32) {
     let mut r = (0, 0, 0);
@@ -4639,11 +4956,35 @@ fn play_sound(tone: &crate::config::Tone) {
     }
 }
 
-fn desktop_notify(title: &str, body: &str, urgent: bool) {
-    if std::env::var_os("TRIX_NO_NOTIFY").is_some() {
-        return;
+/// What a notification waiting for a click is about: an agent, or the
+/// workspace's or the month's budget. Each has at most one waiting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum About {
+    Agent(u32),
+    Budget,
+    MonthlyBudget,
+}
+
+impl About {
+    /// The agent a click on it opens.
+    fn agent(self) -> Option<u32> {
+        match self {
+            About::Agent(id) => Some(id),
+            _ => None,
+        }
     }
-    crate::platform::notify(title, body, urgent);
+}
+
+/// The most notifications kept waiting for a click: each holds a
+/// `notify-send` and a thread until it's clicked, closed or withdrawn, and a
+/// notification server may keep urgent ones up for good.
+const MAX_NOTICES: usize = 16;
+
+fn desktop_notify(title: &str, body: &str, urgent: bool, clicked: Option<Box<dyn FnOnce() + Send>>) -> Option<crate::platform::Notice> {
+    if std::env::var_os("TRIX_NO_NOTIFY").is_some() {
+        return None;
+    }
+    crate::platform::notify(title, body, urgent, clicked)
 }
 
 /// trix's own copies (selection, paths): the user asked for them.
@@ -4807,6 +5148,145 @@ mod tests {
         // A new month starts over.
         app.handle(AppEvent::Month(now.next(), month(64_000_000)));
         assert_eq!(app.month_level, 1, "warned again in the new month");
+    }
+
+    /// Claude agents a, b, c… with ids 1, 2, 3…, all at work, none focused
+    /// in particular (the first is).
+    fn working_agents(names: &[&str]) -> App {
+        let mut app = test_app();
+        for (n, name) in names.iter().enumerate() {
+            let mut a = crate::agent::test_agent(Kind::Claude);
+            a.id = n as u32 + 1;
+            a.number = n + 1;
+            a.name = (*name).into();
+            // What the workspace saves it by.
+            app.specs.insert(a.id, sleeper(name, Path::new("/tmp")));
+            app.agents.push(a);
+        }
+        for id in 1..=names.len() as u32 {
+            hook(&mut app, id, "UserPromptSubmit");
+        }
+        app
+    }
+
+    fn hook(app: &mut App, agent: u32, event: &str) {
+        let msg = crate::hooks::HookMsg { agent, source: "claude".into(), event: event.into(), tool: Some("Bash".into()), detail: None, session: None, transcript: None, seq: 0 };
+        app.handle(AppEvent::Hook(msg));
+    }
+
+    fn hook_named(app: &mut App, name: &str, event: &str) {
+        let id = id_of(app, name);
+        hook(app, id, event);
+    }
+
+    fn order(app: &App) -> Vec<&str> {
+        app.agents.iter().map(|a| a.name.as_str()).collect()
+    }
+
+    fn id_of(app: &App, name: &str) -> u32 {
+        app.agents.iter().find(|a| a.name == name).unwrap().id
+    }
+
+    #[test]
+    fn an_agent_that_needs_you_goes_to_the_top() {
+        let mut app = working_agents(&["a", "b", "c", "d"]);
+        hook_named(&mut app, "c", "PermissionRequest");
+        assert_eq!(app.agents[0].state, State::Blocked);
+        assert_eq!(order(&app), ["c", "a", "b", "d"]);
+        // Two in turn: the newest first.
+        hook_named(&mut app, "d", "PermissionRequest");
+        assert_eq!(order(&app), ["d", "c", "a", "b"]);
+        // Answered, it stays where it went; still blocked, it doesn't move again.
+        hook_named(&mut app, "d", "UserPromptSubmit");
+        hook_named(&mut app, "c", "PermissionRequest");
+        assert_eq!(order(&app), ["d", "c", "a", "b"]);
+        // Already first: nothing changes.
+        hook_named(&mut app, "d", "PermissionRequest");
+        assert_eq!(order(&app), ["d", "c", "a", "b"]);
+        // Saved in that order, so a restore brings it back so.
+        let saved: Vec<String> = app.snapshot().agents.iter().map(|s| s.name.clone()).collect();
+        assert_eq!(saved, ["d", "c", "a", "b"]);
+    }
+
+    #[test]
+    fn an_agent_that_needs_you_goes_below_the_pinned_ones() {
+        let mut app = working_agents(&["a", "b", "c", "d"]);
+        app.toggle_pin(id_of(&app, "b"));
+        app.toggle_pin(id_of(&app, "d"));
+        assert_eq!(order(&app), ["b", "d", "a", "c"]);
+        hook_named(&mut app, "c", "PermissionRequest");
+        assert_eq!(order(&app), ["b", "d", "c", "a"], "first after the pinned");
+        // A pinned one that needs you stays where it is.
+        hook_named(&mut app, "d", "PermissionRequest");
+        assert_eq!(order(&app), ["b", "d", "c", "a"]);
+        // Already in the first unpinned place: nothing changes.
+        hook_named(&mut app, "c", "UserPromptSubmit");
+        hook_named(&mut app, "c", "PermissionRequest");
+        assert_eq!(order(&app), ["b", "d", "c", "a"]);
+    }
+
+    #[test]
+    fn only_needing_you_moves_an_agent() {
+        let mut app = working_agents(&["a", "b", "c"]);
+        hook_named(&mut app, "c", "Stop");
+        assert_eq!(app.agents[2].state, State::Done);
+        assert!(app.agents[2].unseen);
+        assert_eq!(order(&app), ["a", "b", "c"], "finished: no move");
+    }
+
+    #[test]
+    fn alt_number_stays_bound_to_its_agent_across_reorders() {
+        let mut app = working_agents(&["claude", "gemini", "codex", "shell"]);
+        let jump = |app: &mut App, c: char| app.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT));
+        // codex (#3) needs you and moves to the top, just before alt+3 lands.
+        hook_named(&mut app, "codex", "PermissionRequest");
+        assert_eq!(order(&app), ["codex", "claude", "gemini", "shell"]);
+        assert_eq!(app.agent_number(0), 3);
+        jump(&mut app, '3');
+        assert_eq!(app.agents[app.focus].name, "codex", "alt+3 still opens codex");
+        jump(&mut app, '1');
+        assert_eq!(app.agents[app.focus].name, "claude");
+        jump(&mut app, '2');
+        assert_eq!(app.agents[app.focus].name, "gemini");
+        jump(&mut app, '4');
+        assert_eq!(app.agents[app.focus].name, "shell");
+        // Pinning moves shell (#4) to the top; numbers stay bound.
+        app.toggle_pin(id_of(&app, "shell"));
+        assert_eq!(order(&app), ["shell", "codex", "claude", "gemini"]);
+        jump(&mut app, '3');
+        assert_eq!(app.agents[app.focus].name, "codex");
+        jump(&mut app, '4');
+        assert_eq!(app.agents[app.focus].name, "shell");
+        // Closing gemini (#2) leaves the others' numbers intact and frees 2 for reuse.
+        app.close(id_of(&app, "gemini"));
+        assert_eq!(app.next_number(), 2);
+        jump(&mut app, '2');
+        assert_eq!(app.agents[app.focus].name, "shell", "freed number does not jump elsewhere");
+        jump(&mut app, '3');
+        assert_eq!(app.agents[app.focus].name, "codex");
+    }
+
+    #[test]
+    fn the_focus_stays_on_the_agent_you_are_in() {
+        let mut app = working_agents(&["a", "b", "c", "d"]);
+        app.set_focus(1);
+        let b = id_of(&app, "b");
+        app.drag = Some(Drag { agent: b, origin: Rect::default(), moved: false });
+        // d moves past b: b is one further down, and still the one typed into.
+        hook_named(&mut app, "d", "PermissionRequest");
+        assert_eq!(order(&app), ["d", "a", "b", "c"]);
+        assert_eq!(app.agents[app.focus].id, b);
+        assert_eq!(app.drag.as_ref().map(|d| d.agent), Some(b));
+        // The focused agent itself moving: the focus goes with it.
+        hook(&mut app, b, "PermissionRequest");
+        assert_eq!(order(&app), ["b", "d", "a", "c"]);
+        assert_eq!(app.agents[app.focus].id, b);
+        // An agent behind the focus moving to a place behind it too.
+        app.toggle_pin(id_of(&app, "a"));
+        app.set_focus(app.index_of(id_of(&app, "a")).unwrap());
+        hook_named(&mut app, "c", "PermissionRequest");
+        assert_eq!(order(&app), ["a", "c", "b", "d"]);
+        assert_eq!(app.agents[app.focus].name, "a");
     }
 
     #[test]
@@ -6215,6 +6695,129 @@ mod tests {
     }
 
     #[test]
+    fn a_clicked_notification_shows_its_agent() {
+        let mut app = test_app();
+        let a = app.spawn_quiet(sleeper("a", Path::new("/tmp"))).unwrap();
+        let b = app.spawn_quiet(sleeper("b", Path::new("/tmp"))).unwrap();
+        app.set_focus(app.index_of(a).unwrap());
+        app.agents[1].unseen = true;
+        // Detached: nothing to raise, but the next attach shows it.
+        app.client_pid = None;
+        app.handle(AppEvent::NotifyClicked(Some(b)));
+        assert_eq!(app.focus, app.index_of(b).unwrap());
+        assert!(!app.agents[1].unseen, "seen now");
+        app.handle(AppEvent::NotifyClicked(None));
+        app.handle(AppEvent::NotifyClicked(Some(999)));
+        assert_eq!(app.focus, app.index_of(b).unwrap(), "a closed agent's, or the workspace's: focus stays");
+
+        // What only shows something closes, so the agent isn't behind it.
+        app.modal = Some(Modal::Help);
+        app.handle(AppEvent::NotifyClicked(Some(a)));
+        assert!(app.modal.is_none() && app.focus == app.index_of(a).unwrap());
+        // What you're typing into or answering stays.
+        app.modal = Some(Modal::Rename(a, TextInput::default()));
+        app.handle(AppEvent::NotifyClicked(Some(b)));
+        assert!(matches!(app.modal, Some(Modal::Rename(..))));
+        app.modal = Some(Modal::ConfirmQuit(0));
+        app.handle(AppEvent::NotifyClicked(Some(a)));
+        assert!(matches!(app.modal, Some(Modal::ConfirmQuit(_))));
+        for x in &app.agents {
+            x.shutdown();
+        }
+    }
+
+    #[test]
+    fn detaching_forgets_the_terminal_a_click_would_raise() {
+        let mut app = test_app();
+        app.client_pid = Some(4242);
+        // alt+d: `Out::bye` takes the client before `Detached` arrives, so
+        // only on_detach is there to forget it.
+        app.on_detach();
+        assert_eq!(app.client_pid, None);
+    }
+
+    #[test]
+    fn a_notification_stops_waiting_once_its_news_is_old() {
+        use crate::platform::Notice;
+        let mut app = test_app();
+        let a = app.spawn_quiet(sleeper("a", Path::new("/tmp"))).unwrap();
+        let b = app.spawn_quiet(sleeper("b", Path::new("/tmp"))).unwrap();
+        app.set_focus(app.index_of(a).unwrap());
+        let first = Notice::default();
+        app.keep_notice(About::Agent(b), Some(first.clone()));
+        let budget = Notice::default();
+        app.keep_notice(About::Budget, Some(budget.clone()));
+        let second = Notice::default();
+        app.keep_notice(About::Agent(b), Some(second.clone()));
+        assert!(!first.waiting(), "a newer one about b replaces it");
+        assert!(second.waiting() && budget.waiting());
+        assert_eq!(app.notices.len(), 2);
+
+        app.set_focus(app.index_of(b).unwrap());
+        assert!(!second.waiting(), "b is seen: nothing to click for");
+        assert!(budget.waiting());
+
+        let many: Vec<Notice> = (0..MAX_NOTICES as u32 + 3).map(|i| {
+            let n = Notice::default();
+            app.keep_notice(About::Agent(1000 + i), Some(n.clone()));
+            n
+        }).collect();
+        assert_eq!(app.notices.len(), MAX_NOTICES, "capped");
+        assert!(!budget.waiting() && !many[0].waiting(), "the oldest go first");
+        assert!(many.last().unwrap().waiting());
+
+        app.shutdown_all();
+        assert!(app.notices.is_empty() && many.iter().all(|n| !n.waiting()), "`trix kill` leaves none waiting");
+    }
+
+    #[test]
+    fn every_way_an_agent_is_seen_or_closed_withdraws_its_notifications() {
+        use crate::platform::Notice;
+        let mut app = test_app();
+        let a = app.spawn_quiet(sleeper("a", Path::new("/tmp"))).unwrap();
+        let b = app.spawn_quiet(sleeper("b", Path::new("/tmp"))).unwrap();
+        let c = app.spawn_quiet(sleeper("c", Path::new("/tmp"))).unwrap();
+        let keep = |app: &mut App, about| {
+            let n = Notice::default();
+            app.keep_notice(about, Some(n.clone()));
+            n
+        };
+
+        // Back to trix's terminal, on the agent it was showing.
+        app.set_focus(app.index_of(a).unwrap());
+        app.handle(AppEvent::FocusLost);
+        let on_a = keep(&mut app, About::Agent(a));
+        app.handle(AppEvent::FocusGained);
+        assert!(!on_a.waiting(), "focus gained: a is seen");
+
+        // Closing an agent: its own go, and so do those of the agent that
+        // slides into its place.
+        let on_b = keep(&mut app, About::Agent(b));
+        let on_c = keep(&mut app, About::Agent(c));
+        app.set_focus(app.index_of(c).unwrap());
+        let on_c = { assert!(!on_c.waiting()); keep(&mut app, About::Agent(c)) };
+        app.set_focus(app.index_of(a).unwrap());
+        let ic = app.index_of(c).unwrap();
+        app.agents[ic].unseen = true;
+        let on_c_again = keep(&mut app, About::Agent(c));
+        assert!(!on_c.waiting() && on_c_again.waiting());
+        app.close(b);
+        assert!(!on_b.waiting(), "closed: nothing to show");
+        assert!(on_c_again.waiting(), "c isn't looked at yet");
+        app.close(a);
+        assert_eq!(app.agents[app.focus].id, c);
+        assert!(!on_c_again.waiting(), "c slid into focus: seen");
+
+        // The workspace's budget and the month's are kept apart.
+        let budget = keep(&mut app, About::Budget);
+        let month = keep(&mut app, About::MonthlyBudget);
+        assert!(budget.waiting() && month.waiting());
+        for x in &app.agents {
+            x.shutdown();
+        }
+    }
+
+    #[test]
     fn an_agent_that_needs_you_past_idle_after_is_flagged() {
         let mut app = test_app();
         let id = app.spawn_quiet(sleeper("tester", Path::new("/tmp"))).unwrap();
@@ -6529,6 +7132,22 @@ mod tests {
     }
 
     #[test]
+    fn make_worktree_refuses_a_plain_or_broken_leftover_folder() {
+        let dir = repo_with_setup("leftover");
+        let stale = worktree_path(&dir, "w");
+        std::fs::create_dir_all(stale.join(".cache")).unwrap();
+        let err = make_worktree(&dir, "w").unwrap_err().to_string();
+        assert!(err.contains("not a git worktree"), "{err}");
+
+        // A dead .git pointer from a half-removed worktree is refused too.
+        std::fs::write(stale.join(".git"), "gitdir: /nonexistent/worktree\n").unwrap();
+        let err = make_worktree(&dir, "w").unwrap_err().to_string();
+        assert!(err.contains("not a git worktree"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn cleanup_is_refused_while_this_sessions_restore_offer_has_the_worktree() {
         let (_keep, wt) = {
             let dir = repo_with_setup("cleanup-offer");
@@ -6782,10 +7401,71 @@ mod tests {
         enter(&mut app);
         enter(&mut app);
         assert!(error(&app).unwrap().starts_with("not a folder"));
+        // A broken symlink in the way is also no folder to make.
+        let link = root.join("dangling");
+        std::os::unix::fs::symlink(root.join("missing-target"), &link).unwrap();
+        app.modal = Some(Modal::New(NewForm { kind: Kind::Custom, main: Vec::new(), more: false, field: 0, top: Default::default(), name: TextInput::new("mk3"), name_touched: true, dir: TextInput::new(&link.display().to_string()), folders: Folders::new(root.clone(), Vec::new(), ""), prompt: TextInput::default(), worktree: false, args: TextInput::new("exec sleep 60"), error: None, skip_setup: false, create: None }));
+        enter(&mut app);
+        assert!(error(&app).unwrap().starts_with("not a folder"));
         for a in &app.agents {
             a.shutdown();
         }
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn worktree_form_handles_missing_folders_without_empty_dirs() {
+        let mut app = test_app();
+        let repo = repo_with_setup("wt-missing-folder");
+        // No .trix.toml trust prompt for this test.
+        let _ = std::fs::remove_file(repo.join(".trix.toml"));
+        let enter = |app: &mut App| app.modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let error = |app: &App| match &app.modal {
+            Some(Modal::New(f)) => f.error.clone(),
+            _ => None,
+        };
+
+        // 1. Editing Folder to `<repo>/.trix/worktrees/<new>` with worktree on
+        //    creates the real git worktree directly instead of making an empty
+        //    non-worktree folder first.
+        let planned = repo.join(".trix/worktrees/fresh-wt");
+        app.modal = Some(Modal::New(NewForm {
+            kind: Kind::Custom,
+            main: Vec::new(),
+            more: false,
+            field: 1,
+            top: Default::default(),
+            name: TextInput::new("fresh-wt"),
+            name_touched: false,
+            dir: TextInput::new(&planned.display().to_string()),
+            folders: Folders::new(repo.clone(), Vec::new(), ""),
+            prompt: TextInput::default(),
+            worktree: true,
+            args: TextInput::new("exec sleep 60"),
+            error: None,
+            skip_setup: false,
+            create: None,
+        }));
+        enter(&mut app);
+        assert!(app.modal.is_none(), "expected launch, got error: {:?}", error(&app));
+        assert!(is_git_worktree(&planned), "created a real git worktree");
+        assert_eq!(app.agents.last().unwrap().cwd, planned);
+
+        // 2. A missing folder outside `.trix/worktrees/` with worktree on
+        //    never offers to create an empty folder and never leaves one behind.
+        let outside = std::env::temp_dir().join(format!("trix-wt-outside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&outside);
+        app.modal = Some(worktree_form(&outside, "nope"));
+        enter(&mut app);
+        assert!(error(&app).unwrap().contains("worktree needs an existing git repository"));
+        enter(&mut app);
+        assert!(!outside.exists(), "no empty directory created for worktree mode");
+
+        for a in &app.agents {
+            a.shutdown();
+        }
+        let _ = std::fs::remove_dir_all(&repo);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 
     #[test]
@@ -7015,6 +7695,90 @@ mod tests {
         let stat = git(&dir, DIFF_STAT).expect("diff-index runs");
         assert_eq!(parse_shortstat(&stat), (2, 1, 0), "the edit, and the rename as one file: {stat}");
         assert_eq!(std::fs::metadata(&index).and_then(|m| m.modified()).unwrap(), before, "the index is left alone");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Its submodules' index too: a touched file in one is enough for a plain
+    /// `diff-index` to take that index's lock and write it.
+    #[test]
+    fn the_diff_stat_never_writes_a_submodules_index() {
+        let dir = std::env::temp_dir().join(format!("trix-test-subindex-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let git = |at: &str, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir.join(at))
+                .args(["-c", "protocol.file.allow=always", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        git("src", &["init", "-q", "-b", "main"]);
+        std::fs::write(dir.join("src/f"), "1\n").unwrap();
+        git("src", &["add", "-A"]);
+        git("src", &["commit", "-qm", "x"]);
+        std::fs::create_dir(dir.join("r")).unwrap();
+        git("r", &["init", "-q", "-b", "main"]);
+        git("r", &["submodule", "add", "-q", dir.join("src").to_str().unwrap(), "sub"]);
+        git("r", &["commit", "-qam", "sub"]);
+        let index = dir.join("r/.git/modules/sub/index");
+        let state = || (std::fs::read(&index).unwrap(), std::fs::metadata(&index).unwrap().modified().unwrap());
+        // Same content, other times: what makes `git status` refresh the index.
+        let touch = |secs| {
+            let t = std::time::SystemTime::now() + std::time::Duration::from_secs(secs);
+            std::fs::File::options().write(true).open(dir.join("r/sub/f")).unwrap().set_modified(t).unwrap();
+        };
+        touch(10);
+        let before = state();
+        assert_eq!(diff_of(&dir.join("r")), Some((0, 0, 0)));
+        crate::review::load(&dir.join("r")).expect("a review of it");
+        assert!(state() == before, "a look and a review leave the submodule's index alone");
+        // It can tell: without the flag, diff-index writes it.
+        touch(20);
+        git("r", &["diff-index", "-M", "--shortstat", "HEAD"]);
+        assert!(state() != before, "the control");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cards_diff_counts_new_files_as_the_review_does() {
+        let dir = std::env::temp_dir().join(format!("trix-test-carddiff-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let run = |args: &[&str]| {
+            let ok = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+                .args(args)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            assert!(ok, "git {args:?}");
+        };
+        run(&["init", "-q"]);
+        std::fs::write(dir.join("new.rs"), "a\nb\nc\n").unwrap();
+        assert_eq!(diff_of(&dir), Some((1, 3, 0)), "no HEAD yet: the untracked file alone");
+
+        std::fs::write(dir.join(".gitignore"), "ignored/\n").unwrap();
+        std::fs::write(dir.join("kept"), "1\n2\n").unwrap();
+        run(&["add", ".gitignore", "kept"]);
+        run(&["commit", "-q", "--no-verify", "-m", "init"]);
+        std::fs::write(dir.join("kept"), "1\n").unwrap();
+        std::fs::write(dir.join("sub/deep.txt"), "x\ny").unwrap();
+        std::fs::write(dir.join("blob.bin"), [1, 0, 2]).unwrap();
+        std::fs::create_dir_all(dir.join("ignored")).unwrap();
+        std::fs::write(dir.join("ignored/out.log"), "1\n2\n3\n4\n").unwrap();
+
+        let want = (4, 5, 1);
+        assert_eq!(diff_of(&dir), Some(want), "the edit, new.rs, sub/deep.txt and blob.bin (no lines); not what's ignored");
+        assert_eq!(diff_of(&dir.join("sub")), Some(want), "the whole repository's, from a folder in it");
+        let (files, _) = crate::review::load(&dir).unwrap();
+        let review = files.iter().fold((files.len() as u32, 0, 0), |(n, a, r), f| (n, a + f.added, r + f.removed));
+        assert_eq!(review, want, "what the review shows");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -7445,6 +8209,58 @@ mod tests {
         assert!(app.snapshot().grid);
         app.view = View::Focus;
         assert!(!app.snapshot().grid, "and forgotten once it's off");
+        for a in &app.agents {
+            a.shutdown();
+        }
+    }
+
+    #[test]
+    fn skipped_agents_during_restore_stay_in_snapshot() {
+        let mut app = test_app();
+        let gone = std::env::temp_dir().join(format!("trix-missing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&gone);
+        let ext = SavedAgent {
+            kind: "claude".into(),
+            name: "ext".into(),
+            cwd: gone.clone(),
+            command: Some("--model claude-opus-5-5".into()),
+            session: Some("11111111-2222-4333-8444-555555555555".into()),
+            pinned: true,
+            inherited: Vec::new(),
+            family: None,
+        };
+        let ok = SavedAgent {
+            kind: "shell".into(),
+            name: "ok".into(),
+            cwd: std::env::temp_dir(),
+            command: None,
+            session: None,
+            pinned: false,
+            inherited: Vec::new(),
+            family: None,
+        };
+        app.pending_restore = Some(crate::state::Saved::new(0, vec![ok, ext.clone()]));
+        app.config.workspace.restore = crate::config::Restore::Always;
+        app.on_attach(PathBuf::from("/"));
+
+        assert_eq!(app.agents.len(), 1);
+        assert!(app.toast.as_ref().is_some_and(|t| t.text.contains("skipped ext (folder gone)")));
+        let snap = app.snapshot();
+        assert_eq!(snap.agents.len(), 2, "the skipped agent must not be dropped from the next save");
+        let kept = snap.agents.iter().find(|a| a.name == "ext").expect("ext still saved");
+        assert_eq!((&kept.cwd, &kept.command, &kept.session, kept.pinned), (&ext.cwd, &ext.command, &ext.session, true));
+        assert_eq!(app.saved_unopened().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["ext"], "unrestored agents stay visible to worktree protection");
+
+        // If an agent with the same name and folder is opened again, snapshot() must not duplicate it.
+        std::fs::create_dir_all(&gone).unwrap();
+        let mut reopened = crate::agent::test_agent(Kind::Claude);
+        reopened.name = "ext".into();
+        reopened.cwd = gone.clone();
+        let id = reopened.id;
+        app.specs.insert(id, Spawn { kind: Kind::Claude, name: "ext".into(), cwd: gone.clone(), command: None, prompt: None, branch_note: None, resume: None, fork: false, runtime: Default::default() });
+        app.agents.push(reopened);
+        assert_eq!(app.snapshot().agents.iter().filter(|a| a.name == "ext").count(), 1, "reopened agent must not be duplicated in snapshot");
+        let _ = std::fs::remove_dir_all(&gone);
         for a in &app.agents {
             a.shutdown();
         }

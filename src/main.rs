@@ -856,6 +856,31 @@ fn attach_once(stream: std::os::unix::net::UnixStream, mode: Mode, reset: fn()) 
     }
 }
 
+/// Frame pacing and background tick cadences for the workspace server loop.
+const FRAME: Duration = Duration::from_millis(8); // ~120 fps ceiling
+const ANIM: Duration = Duration::from_millis(90);
+const TICK: Duration = Duration::from_millis(250);
+/// Wait before retrying a draw when the controller is already over `SLOW_BEHIND`.
+const BEHIND_WAIT: Duration = Duration::from_millis(16);
+
+/// When the next draw should be attempted. A controller still draining its
+/// backlog (`behind`) can't accept a frame yet, so wait a beat from `now`
+/// instead of returning a past `last_draw + FRAME` (which would turn
+/// `recv_timeout` into a zero-timeout busy-spin).
+fn next_frame_due(now: Instant, last_draw: Instant, attached: bool, dirty: bool, behind: bool, anim: Option<Instant>) -> Instant {
+    if !attached {
+        return now + Duration::from_secs(5);
+    }
+    if dirty {
+        if behind { now + BEHIND_WAIT } else { last_draw + FRAME }
+    } else if let Some(t) = anim {
+        let due = t.max(last_draw + ANIM);
+        if behind { due.max(now + BEHIND_WAIT) } else { due }
+    } else {
+        now + Duration::from_secs(5)
+    }
+}
+
 /// The background workspace. Owns every agent; renders into whichever client
 /// is attached, or nowhere.
 fn server() -> anyhow::Result<()> {
@@ -864,7 +889,7 @@ fn server() -> anyhow::Result<()> {
         return Ok(());
     };
     platform::raise_fd_limit();
-    let exe = std::env::current_exe()?;
+    let exe = platform::trix_exe()?;
     let (tx, rx) = mpsc::channel::<AppEvent>();
     hooks::sweep_stale();
     let socket = hooks::socket_path();
@@ -884,9 +909,6 @@ fn server() -> anyhow::Result<()> {
         eprintln!("trix: reattached {back} agent{} left running", if back == 1 { "" } else { "s" });
     }
 
-    const FRAME: Duration = Duration::from_millis(8); // ~120 fps ceiling
-    const ANIM: Duration = Duration::from_millis(90);
-    const TICK: Duration = Duration::from_millis(250);
     let mut last_draw = Instant::now().checked_sub(Duration::from_secs(1)).unwrap_or_else(Instant::now);
     let mut last_tick = Instant::now();
     let mut last_slow = Instant::now();
@@ -899,13 +921,8 @@ fn server() -> anyhow::Result<()> {
         // Animations draw when the picture changes, not on a fixed beat: a
         // blinking "needs you" alone means a frame every 540 ms, not 11 a second.
         let anim = if attached { app.next_frame_change() } else { None };
-        let frame_due = if attached && app.dirty {
-            last_draw + FRAME
-        } else if let Some(t) = anim {
-            t.max(last_draw + ANIM)
-        } else {
-            now + Duration::from_secs(5)
-        };
+        let behind = attached && (app.dirty || anim.is_some()) && out.controller_behind();
+        let frame_due = next_frame_due(now, last_draw, attached, app.dirty, behind, anim);
         let deadline = frame_due.min(last_tick + TICK).min(app.search_due.unwrap_or(frame_due));
         match rx.recv_timeout(deadline.saturating_duration_since(now)) {
             Ok(ev) => {
@@ -1003,8 +1020,9 @@ fn dispatch(ev: AppEvent, app: &mut App, terminal: &mut Terminal<RemoteBackend>,
 
 fn on_session(ev: SessionEvent, app: &mut App, terminal: &mut Terminal<RemoteBackend>, out: &Out, killed: &mut Vec<UnixStream>) {
     match ev {
-        SessionEvent::Attach { id, stream, cols, rows, cwd, spawn } => {
+        SessionEvent::Attach { id, stream, cols, rows, cwd, spawn, pid } => {
             let kicked = out.attach(id, stream, (cols, rows));
+            app.client_pid = pid;
             // The new terminal is blank: forget the last frame, repaint all.
             let _ = terminal.clear();
             if app.agents.is_empty() {
@@ -1065,7 +1083,39 @@ fn on_session(ev: SessionEvent, app: &mut App, terminal: &mut Terminal<RemoteBac
 
 #[cfg(test)]
 mod tests {
-    use super::{AfterLost, ServerTrix, busy_lines, busy_of, busy_targets, after_lost, may_reattach, take_session, version_note, version_order};
+    use super::{ANIM, AfterLost, BEHIND_WAIT, FRAME, ServerTrix, after_lost, busy_lines, busy_of, busy_targets, may_reattach, next_frame_due, take_session, version_note, version_order};
+
+    #[test]
+    fn a_behind_controller_waits_instead_of_busy_spinning() {
+        let base = std::time::Instant::now();
+        let last_draw = base;
+        let now = base + std::time::Duration::from_secs(1);
+
+        // Normal dirty draw past FRAME: due immediately (last_draw + FRAME <= now).
+        let due = next_frame_due(now, last_draw, true, true, false, None);
+        assert_eq!(due, last_draw + FRAME);
+        assert_eq!(due.saturating_duration_since(now), std::time::Duration::ZERO);
+
+        // Behind controller + dirty: must wait BEHIND_WAIT instead of returning a past deadline.
+        let due = next_frame_due(now, last_draw, true, true, true, None);
+        assert_eq!(due, now + BEHIND_WAIT);
+        assert_eq!(due.saturating_duration_since(now), BEHIND_WAIT);
+
+        // Behind controller + already-due animation: still waits BEHIND_WAIT.
+        let due = next_frame_due(now, last_draw, true, false, true, Some(now));
+        assert_eq!(due, now + BEHIND_WAIT);
+
+        // Behind controller + future animation: keeps the later animation deadline.
+        let later = now + std::time::Duration::from_millis(500);
+        assert_eq!(next_frame_due(now, last_draw, true, false, true, Some(later)), later);
+
+        // Normal animation obeys ANIM floor.
+        let soon = now + std::time::Duration::from_millis(10);
+        assert_eq!(next_frame_due(now, now, true, false, false, Some(soon)), now + ANIM);
+
+        // Detached ignores dirty/behind.
+        assert_eq!(next_frame_due(now, last_draw, false, true, true, Some(now)), now + std::time::Duration::from_secs(5));
+    }
 
     #[test]
     fn a_dropped_terminal_never_takes_control_from_the_one_in_use() {

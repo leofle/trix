@@ -453,6 +453,9 @@ pub struct Case {
     /// How the merge waiting on `merge_when_ready` is made.
     #[serde(default)]
     pub merge_how: How,
+    /// When the merge gate last asked GitHub (unix seconds); 0 means look now.
+    #[serde(default)]
+    pub gate_looked: u64,
     /// The base branch's rules refused the merge: set while the case waits
     /// for an approval.
     #[serde(default)]
@@ -518,6 +521,7 @@ impl Case {
             merge_when_ready: false,
             merge_tries: 0,
             merge_how: How::Now,
+            gate_looked: 0,
             blocked: None,
             review_solves: None,
             w: Watch::default(),
@@ -1709,6 +1713,7 @@ fn next_round(c: &mut Case, env: &mut dyn Env, mut what: String, open: Vec<Strin
     // Your y was for a commit that's being replaced.
     c.merge_when_ready = false;
     c.merge_tries = 0;
+    c.gate_looked = 0;
     disarm(c, env);
     note(c, env, format!("round {}: back to the fixer", c.round));
     let fixer = c.agent_name(Role::Fixer);
@@ -1737,6 +1742,9 @@ fn next_round(c: &mut Case, env: &mut dyn Env, mut what: String, open: Vec<Strin
 /// what only you decide. Called every couple of seconds; returns whether
 /// the case changed.
 pub fn step(c: &mut Case, root: &Path, env: &mut dyn Env) -> bool {
+    if c.stage.over() && c.closing.is_empty() {
+        return false;
+    }
     let before = c.clone();
     let mut seen = env.agents().unwrap_or_default();
     // Close those done with their part, once they've stopped working.
@@ -1820,6 +1828,7 @@ pub fn step(c: &mut Case, root: &Path, env: &mut dyn Env) -> bool {
                 // What the reviewer read: nothing pushed since is merged.
                 c.checked = Some(c.pr().sha.clone());
                 c.stage = Stage::Gate;
+                c.gate_looked = 0;
             }
             Ask::RoundLimit | Ask::CiFailed => {
                 c.max_rounds = c.max_rounds.max(c.round + 1);
@@ -2030,6 +2039,7 @@ fn take(c: &mut Case, root: &Path, env: &mut dyn Env, role: Role, text: &str) {
             c.verdict = Some(v);
             if pass {
                 c.stage = Stage::Gate;
+                c.gate_looked = 0;
             } else if c.round < c.max_rounds {
                 next_round(c, env, what, failing);
             } else {
@@ -2334,7 +2344,15 @@ fn watch(c: &mut Case, env: &mut dyn Env, seen: &[Seen], name: &str, role: Role)
     }
 }
 
+/// How often the merge gate asks GitHub while waiting on mergeability or CI.
+const GATE_LOOK: u64 = 15;
+
 fn gate(c: &mut Case, env: &mut dyn Env) {
+    let now = env.now();
+    if c.gate_looked != 0 && now >= c.gate_looked && now - c.gate_looked < GATE_LOOK {
+        return;
+    }
+    c.gate_looked = now;
     // First: GitHub runs no CI on a PR that conflicts, so it would wait forever.
     match mergeable(c, env) {
         Mergeable::Unknown => {
@@ -2516,6 +2534,7 @@ fn merge(c: &mut Case, env: &mut dyn Env, retry: bool, how: How) {
     match mergeable(c, env) {
         Mergeable::Unknown => {
             c.merge_when_ready = true;
+            c.gate_looked = env.now();
             note(c, env, format!("GitHub hasn't worked out yet whether PR #{n} merges: merging once it has"));
             return;
         }
@@ -2558,6 +2577,7 @@ fn merge(c: &mut Case, env: &mut dyn Env, retry: bool, how: How) {
         Err(e) if e.contains("Base branch was modified") && c.merge_tries < MERGE_TRIES => {
             c.merge_tries += 1;
             c.merge_when_ready = true;
+            c.gate_looked = env.now();
             note(c, env, format!("{} moved as PR #{n} merged: trying again once GitHub has looked at it again ({} of {MERGE_TRIES})", c.pr().base, c.merge_tries));
         }
         Err(e) if how == How::Now && blocked_by_policy(&e) => blocked(c, env, &e),
@@ -2929,7 +2949,6 @@ pub fn run_pane(id: &str) -> i32 {
     if !c.log.is_empty() && !c.stage.over() {
         std::thread::sleep(std::time::Duration::from_secs(5));
     }
-    let mut said_over = false;
     loop {
         if step(&mut c, &root, &mut env) {
             if let Err(e) = store(&root, &c) {
@@ -2939,10 +2958,12 @@ pub fn run_pane(id: &str) -> i32 {
                 println!("(type the key, then enter)");
             }
         }
-        if c.stage.over() && c.closing.is_empty() && !said_over {
-            said_over = true;
+        if c.stage.over() && c.closing.is_empty() {
             println!("\nCase {} is {}. Its log stays here; close the pane when you're done with it.", c.id, c.stage.label());
             env.say("Finished", &format!("{} · {}", c.id, c.stage.label()));
+            // Stay open so the log stays readable, without polling anything.
+            while env.keys.recv().is_ok() {}
+            return 0;
         }
         std::thread::sleep(std::time::Duration::from_secs(2));
     }
@@ -3249,7 +3270,7 @@ fn start(input: &str) -> Result<String, String> {
 
 /// The pane a stored case runs in. If it can't start, the case is gone.
 fn case_pane(root: &Path, id: &str, repo: &Path) -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe = crate::platform::trix_exe().map_err(|e| e.to_string())?;
     let command = shell_words::join([exe.display().to_string(), "case".into(), "run".into(), id.to_string()]);
     if let Err(e) = control(crate::control::Request::Spawn { kind: "custom".into(), name: Some(id.into()), cwd: repo.to_path_buf(), command: Some(command), prompt: None, worktree: false }) {
         if let Ok(d) = dir_of(root, id) {
@@ -3458,6 +3479,10 @@ mod tests {
         pr_state: &'static str,
         /// `gh pr view --json state,reviewDecision`s: the looks while parked.
         looks: u32,
+        /// `gh pr view --json mergeable` and `/check-runs` calls at the gate.
+        gate_looks: u32,
+        /// `trix ls --json` (`agents()`) calls.
+        agent_looks: u32,
         /// Agents that fail to start, and every try to start one.
         refuse: Vec<String>,
         tries: Vec<String>,
@@ -3493,8 +3518,12 @@ mod tests {
         }
         fn gh(&mut self, _repo: &Path, args: &[&str]) -> Result<String, String> {
             match args {
-                ["api", path] if path.contains("/check-runs") => Ok(self.ci.clone()),
+                ["api", path] if path.contains("/check-runs") => {
+                    self.gate_looks += 1;
+                    Ok(self.ci.clone())
+                }
                 ["pr", "view", _, "--json", "mergeable,mergeStateStatus"] => {
+                    self.gate_looks += 1;
                     let m = if self.mergeable.len() > 1 { self.mergeable.remove(0) } else { self.mergeable.first().copied().unwrap_or("MERGEABLE") };
                     let state = match m {
                         "CONFLICTING" => "DIRTY",
@@ -3560,6 +3589,7 @@ mod tests {
             Ok(())
         }
         fn agents(&mut self) -> Result<Vec<Seen>, String> {
+            self.agent_looks += 1;
             Ok(self.seen.clone())
         }
         fn answer(&mut self) -> Option<char> {
@@ -3680,6 +3710,7 @@ mod tests {
         step(&mut c, &root, &mut env);
         assert_eq!(c.ask, None);
         env.ci = runs(&[("test", "completed", Some("success"))]);
+        env.now += GATE_LOOK;
         step(&mut c, &root, &mut env);
         assert_eq!(c.ask, Some(Ask::Merge));
         assert_eq!(env.said.last().unwrap().0, "Question");
@@ -3933,11 +3964,15 @@ mod tests {
         let (root, mut c) = fixture("unknown");
         let mut env = Fake { now: 1_795_000_000, mergeable: vec!["UNKNOWN", "UNKNOWN", "MERGEABLE"], ..Fake::default() };
         at_gate(&mut c, &mut env);
-        for _ in 0..2 {
+        for i in 0..2 {
+            if i > 0 {
+                env.now += GATE_LOOK;
+            }
             step(&mut c, &root, &mut env);
             assert_eq!((c.ask, c.stage), (None, Stage::Gate));
             assert!(env.said.last().unwrap().1.contains("waiting for GitHub to say whether PR #12 merges"), "{:?}", env.said);
         }
+        env.now += GATE_LOOK;
         step(&mut c, &root, &mut env);
         assert_eq!(c.ask, Some(Ask::Merge));
         // Your y, while GitHub works it out again: it merges once it knows.
@@ -3945,6 +3980,7 @@ mod tests {
         env.keys.push('y');
         step(&mut c, &root, &mut env);
         assert!(env.merged.is_empty() && c.merge_when_ready && c.ask.is_none());
+        env.now += GATE_LOOK;
         step(&mut c, &root, &mut env);
         assert_eq!((c.stage, env.merged.len()), (Stage::Merged, 1));
         let _ = std::fs::remove_dir_all(root.parent().unwrap());
@@ -3960,6 +3996,7 @@ mod tests {
         env.keys.push('y');
         step(&mut c, &root, &mut env);
         assert_eq!((c.ask, c.merge_tries, c.merge_when_ready, env.merged.len()), (None, 1, true, 0));
+        env.now += GATE_LOOK;
         step(&mut c, &root, &mut env);
         assert_eq!((c.stage, env.merged.len()), (Stage::Merged, 1));
         // Not forever: past MERGE_TRIES it asks.
@@ -3968,11 +4005,75 @@ mod tests {
         at_gate(&mut c, &mut env);
         step(&mut c, &root, &mut env);
         env.keys.push('y');
-        for _ in 0..=MERGE_TRIES {
+        for i in 0..=MERGE_TRIES {
+            if i > 0 {
+                env.now += GATE_LOOK;
+            }
             step(&mut c, &root, &mut env);
         }
         assert_eq!((c.ask, env.merged.len()), (Some(Ask::MergeFailed), 0));
         assert!(c.why.contains("Base branch was modified"), "{}", c.why);
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    #[test]
+    fn gate_throttles_github_polls_while_waiting_for_ci_and_mergeability() {
+        let (root, mut c) = fixture("gate-throttle");
+        let mut env = Fake {
+            now: 1_795_000_000,
+            mergeable: vec!["UNKNOWN", "MERGEABLE"],
+            ci: runs(&[("test", "in_progress", None)]),
+            ..Fake::default()
+        };
+        at_gate(&mut c, &mut env);
+        // Overwrite CI back to pending after at_gate sets it green.
+        env.ci = runs(&[("test", "in_progress", None)]);
+
+        // First look queries mergeability once.
+        assert!(step(&mut c, &root, &mut env));
+        assert_eq!(env.gate_looks, 1);
+
+        // Within GATE_LOOK seconds, step() neither queries GitHub nor marks the case changed.
+        env.now += GATE_LOOK - 1;
+        assert!(!step(&mut c, &root, &mut env));
+        assert_eq!(env.gate_looks, 1);
+
+        // Once GATE_LOOK elapses, it checks mergeability + CI (both pending -> stays at gate).
+        env.now += 1;
+        assert!(step(&mut c, &root, &mut env));
+        assert_eq!(env.gate_looks, 3);
+        assert_eq!((c.stage, c.ask), (Stage::Gate, None));
+
+        // Again throttled while waiting on CI.
+        env.now += GATE_LOOK - 1;
+        assert!(!step(&mut c, &root, &mut env));
+        assert_eq!(env.gate_looks, 3);
+
+        // Once CI turns green and GATE_LOOK elapses, it prompts to merge.
+        env.ci = runs(&[("test", "completed", Some("success"))]);
+        env.now += 1;
+        assert!(step(&mut c, &root, &mut env));
+        assert_eq!(env.gate_looks, 5);
+        assert_eq!(c.ask, Some(Ask::Merge));
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    #[test]
+    fn finished_case_stops_polling_agents_once_closing_is_empty() {
+        let (root, mut c) = fixture("finished-idle");
+        let mut env = Fake { now: 1_795_000_000, ..Fake::default() };
+        c.stage = Stage::Merged;
+        c.closing = vec!["triage-12-gate-1".into()];
+        env.seen.push(Seen { name: "triage-12-gate-1".into(), state: "done".into(), cost: 1.5 });
+
+        // Still has an agent to close: step() polls once and closes it.
+        assert!(step(&mut c, &root, &mut env));
+        assert_eq!(env.agent_looks, 1);
+        assert!(c.closing.is_empty());
+
+        // Now over with nothing left to close: step() returns false without polling agents.
+        assert!(!step(&mut c, &root, &mut env));
+        assert_eq!(env.agent_looks, 1);
         let _ = std::fs::remove_dir_all(root.parent().unwrap());
     }
 
@@ -4262,9 +4363,11 @@ mod tests {
         assert_eq!(c.ask, None);
         assert!(env.said.last().unwrap().1.contains("waiting for CI on fixsha"), "{:?}", env.said);
         env.ci = runs(&[("test", "queued", None)]);
+        env.now += GATE_LOOK;
         step(&mut c, &root, &mut env);
         assert_eq!(c.ask, None);
         env.ci = runs(&[("test", "completed", Some("success")), ("lint", "completed", Some("skipped"))]);
+        env.now += GATE_LOOK;
         step(&mut c, &root, &mut env);
         assert_eq!(c.ask, Some(Ask::Merge));
         // Never merged without a checked commit to pin it to.

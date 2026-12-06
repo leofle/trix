@@ -433,7 +433,7 @@ impl ThemeWatcher {
     }
 }
 
-fn from_toml(text: &str) -> Theme {
+pub(crate) fn from_toml(text: &str) -> Theme {
     let mut t = Theme::default();
     let Ok(table) = text.parse::<toml::Table>() else {
         return t;

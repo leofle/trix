@@ -678,29 +678,29 @@ pub(crate) fn caller_name(app: &App, from: Option<u32>) -> Option<String> {
     app.agents.iter().find(|a| a.id == id).map(|a| a.name.clone())
 }
 
-/// An agent by exact name, or by its number in the sidebar.
-pub fn resolve<'a>(names: impl ExactSizeIterator<Item = &'a str> + Clone, target: &str) -> Result<usize, String> {
-    let exact: Vec<usize> = names.clone().enumerate().filter(|(_, n)| *n == target).map(|(i, _)| i).collect();
+/// An agent by exact name, or by its bound number.
+pub fn resolve_numbered<'a>(agents: impl ExactSizeIterator<Item = (&'a str, usize)> + Clone, target: &str) -> Result<usize, String> {
+    let exact: Vec<usize> = agents.clone().enumerate().filter(|(_, (n, _))| *n == target).map(|(i, _)| i).collect();
     match exact.as_slice() {
         [i] => return Ok(*i),
         [] => {}
         _ => return Err(format!("{} agents are named '{target}' — rename one (alt+r), or use its number", exact.len())),
     }
-    let len = names.len();
     if let Ok(n) = target.parse::<usize>()
-        && (1..=len).contains(&n)
+        && n > 0
+        && let Some(i) = agents.clone().position(|(_, num)| num == n)
     {
-        return Ok(n - 1);
+        return Ok(i);
     }
-    if len == 0 {
+    if agents.len() == 0 {
         return Err(format!("no agent '{target}': the workspace is empty"));
     }
-    let have: Vec<&str> = names.collect();
+    let have: Vec<&str> = agents.map(|(n, _)| n).collect();
     Err(format!("no agent '{target}' (agents: {})", have.join(", ")))
 }
 
 fn find(app: &App, target: &str) -> Result<usize, String> {
-    resolve(app.agents.iter().map(|a| a.name.as_str()), target)
+    resolve_numbered(app.agents.iter().enumerate().map(|(i, a)| (a.name.as_str(), app.agent_number(i))), target)
 }
 
 fn not_self(a: &Agent, from: Option<u32>, what: &str) -> Result<(), String> {
@@ -713,7 +713,18 @@ pub fn send_refusal(a: &Agent) -> Option<String> {
         return Some(format!("'{}' is a shell: the prompt would run as a command (--force to type it anyway)", a.name));
     }
     match a.state {
-        State::Idle | State::Working | State::Done => None,
+        State::Idle | State::Working | State::Done => {
+            // The state can lag behind the screen, or a parallel tool's hook
+            // can fire while a permission dialog is still waiting.
+            if a.screen_needs_input() {
+                Some(format!(
+                    "'{}' has a prompt on screen: Enter would answer it — leave it to the human, or --force",
+                    a.name
+                ))
+            } else {
+                None
+            }
+        }
         State::Blocked => Some(format!(
             "'{}' needs you ({}): Enter would answer that prompt — leave it to the human, or --force",
             a.name,
@@ -1226,7 +1237,7 @@ fn listing_json(app: &App, from: Option<u32>) -> String {
         .enumerate()
         .map(|(i, a)| JsonAgent {
             id: a.id,
-            number: i + 1,
+            number: app.agent_number(i),
             name: &a.name,
             kind: a.kind.label(),
             state: match a.state {
@@ -1251,7 +1262,7 @@ fn listing_json(app: &App, from: Option<u32>) -> String {
         .collect();
     let totals = JsonSpend::new(app, &app.totals(), app.config.cost.budget);
     let prices = JsonPrices::new(app);
-    let pending_restore = app.pending_restore.iter().flat_map(|p| &p.agents).map(|a| JsonPending { name: &a.name, cwd: a.cwd.display().to_string() }).collect();
+    let pending_restore = app.saved_unopened().map(|a| JsonPending { name: &a.name, cwd: a.cwd.display().to_string() }).collect();
     let now = std::time::SystemTime::now();
     let (idle, detached) = app.left_alone(now);
     let list = JsonList {
@@ -1693,8 +1704,9 @@ mod tests {
 
     #[test]
     fn resolves_names_then_numbers() {
+        let resolve = |ns: &[&str], t: &str| resolve_numbered(ns.iter().enumerate().map(|(i, &n)| (n, i + 1)), t);
         let names = ["web", "api", "2", "api-2"];
-        let r = |t: &str| resolve(names.iter().copied(), t);
+        let r = |t: &str| resolve(&names, t);
         assert_eq!(r("api"), Ok(1));
         assert_eq!(r("2"), Ok(2), "a name wins over a number");
         assert_eq!(r("4"), Ok(3));
@@ -1703,8 +1715,20 @@ mod tests {
         assert!(r("0").is_err());
         assert!(r("ap").is_err(), "no prefix matching");
         let twins = ["x", "x"];
-        assert!(resolve(twins.iter().copied(), "x").unwrap_err().contains("2 agents"));
-        assert!(resolve([].iter().copied(), "x").unwrap_err().contains("empty"));
+        assert!(resolve(&twins, "x").unwrap_err().contains("2 agents"));
+        assert!(resolve(&[], "x").unwrap_err().contains("empty"));
+    }
+
+    #[test]
+    fn resolves_by_bound_number_after_reorder() {
+        let agents = [("codex", 3), ("claude", 1), ("gemini", 2)];
+        let r = |t: &str| resolve_numbered(agents.into_iter(), t);
+        assert_eq!(r("3"), Ok(0), "bound number finds codex at index 0");
+        assert_eq!(r("1"), Ok(1));
+        assert_eq!(r("2"), Ok(2));
+        // A gap from a closed agent doesn't match by position.
+        let gapped = [("codex", 3), ("claude", 1)];
+        assert!(resolve_numbered(gapped.into_iter(), "2").is_err());
     }
 
     #[test]
@@ -1724,6 +1748,20 @@ mod tests {
         a.set_state(State::Idle, true);
         a.kind = Kind::Shell;
         assert!(send_refusal(&a).unwrap().contains("shell"));
+        a.shutdown();
+    }
+
+    #[test]
+    fn send_refuses_when_screen_shows_a_prompt() {
+        let mut a = test_agent(Kind::Claude);
+        let mut p: alacritty_terminal::vte::ansi::Processor = Default::default();
+        p.advance(&mut *a.term.lock(), b"Do you want to proceed?\r\n1. Yes\r\n2. No\r\n");
+        a.last_output = Instant::now();
+        for s in [State::Idle, State::Working, State::Done] {
+            a.set_state(s, true);
+            let why = send_refusal(&a).expect("prompt on screen should refuse send");
+            assert!(why.contains("prompt on screen"), "{s:?}: {why}");
+        }
         a.shutdown();
     }
 

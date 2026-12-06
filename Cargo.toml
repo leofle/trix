@@ -1,6 +1,6 @@
 [package]
 name = "trix"
-version = "1.7.6"
+version = "1.7.17"
 edition = "2024"
 license = "MIT"
 description = "A terminal workspace where coding agents live"
@@ -32,3 +32,8 @@ lto = "thin"
 codegen-units = 1
 strip = true
 panic = "abort"
+
+# Real binaries, end to end: `cargo bench --bench e2e` (benches/e2e.rs).
+[[bench]]
+name = "e2e"
+harness = false
