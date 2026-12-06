@@ -5079,7 +5079,7 @@ mod tests {
     #[test]
     fn clicking_the_update_pill_opens_confirm_modal_and_handles_actions() {
         let mut app = clickable_app();
-        let plan = crate::update::Plan::for_method("9.9.9", crate::update::Method::Brew { upgrade: true }, crate::update::Os::MacOs);
+        let plan = crate::update::Plan::for_method("9.9.9", crate::update::Method::Brew, crate::update::Os::MacOs);
         app.handle(AppEvent::Update(crate::update::Feed { latest: Some("9.9.9".into()), plan: Some(plan), error: None }));
         let shown = buf_text(&frame(&mut app));
         assert!(shown.contains("↑ v9.9.9"), "top bar shows update pill:\n{shown}");
@@ -5141,7 +5141,7 @@ mod tests {
         a.set_state(State::Idle, false);
         app.agents.push(a);
 
-        let plan = crate::update::Plan::for_method("9.9.9", crate::update::Method::Brew { upgrade: true }, crate::update::Os::MacOs);
+        let plan = crate::update::Plan::for_method("9.9.9", crate::update::Method::Brew, crate::update::Os::MacOs);
         app.handle(AppEvent::Update(crate::update::Feed { latest: Some("9.9.9".into()), plan: Some(plan), error: None }));
         assert!(buf_text(&frame(&mut app)).contains("↑ v9.9.9"));
 

@@ -15,7 +15,9 @@
 
 use serde::{Deserialize, Serialize};
 use std::ffi::{OsStr, OsString};
-use std::os::unix::fs::PermissionsExt;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::Sender;
@@ -72,18 +74,18 @@ impl Os {
 /// How this machine should update trix.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Method {
-    /// Homebrew (`upgrade: true` when trix is already a Homebrew formula).
-    Brew { upgrade: bool },
-    /// Arch / Omarchy Linux pacman package from the GitHub release.
+    /// Homebrew owns the running binary.
+    Brew,
+    /// Arch / Omarchy Linux pacman owns the running binary.
     Pacman,
-    /// Prebuilt release tarball installed to `dest`.
+    /// Prebuilt release tarball replacing `dest`.
     Tarball { dest: PathBuf },
 }
 
 impl Method {
     pub fn label(&self) -> &'static str {
         match self {
-            Method::Brew { .. } => "Homebrew",
+            Method::Brew => "Homebrew",
             Method::Pacman => "pacman",
             Method::Tarball { .. } => "release binary",
         }
@@ -102,8 +104,7 @@ pub struct Plan {
 impl Plan {
     pub fn for_method(version: &str, method: Method, os: Os) -> Self {
         let commands = match &method {
-            Method::Brew { upgrade: true } => vec![format!("brew update && brew upgrade {BREW_FORMULA}")],
-            Method::Brew { upgrade: false } => vec![format!("brew update && brew install {BREW_FORMULA}")],
+            Method::Brew => vec![format!("brew update && brew upgrade {BREW_FORMULA}")],
             Method::Pacman => {
                 let base = format!("{RELEASES_DOWNLOAD}/v{version}");
                 vec![
@@ -215,21 +216,17 @@ pub struct Probe {
 }
 
 /// Decide the upgrade plan from `probe`:
-/// 1. If trix is installed via Homebrew (path or `brew list`), upgrade with brew.
-/// 2. On Linux, if trix is installed via pacman (`pacman -Q`), upgrade with pacman.
-/// 3. If Homebrew is installed on the system, use Homebrew.
-/// 4. On Linux, if `pacman` is installed on the system, use pacman.
-/// 5. Otherwise, download and verify the release tarball.
+/// 1. If Homebrew is available and owns the running binary, upgrade via brew.
+/// 2. On Linux, if `pacman` is available and owns the running binary, upgrade via pacman.
+/// 3. Otherwise, replace the running binary (or `~/.local/bin/trix` for dev
+///    builds) from the verified GitHub release tarball so we never install a
+///    second shadowed copy.
 pub fn plan_from(probe: &Probe, version: &str) -> Plan {
     let os = probe.os.unwrap_or_else(Os::current);
     let in_brew = exe_in_homebrew(&probe.exe);
     let method = if probe.has_brew && (in_brew || probe.brew_owns_trix) {
-        Method::Brew { upgrade: true }
+        Method::Brew
     } else if os == Os::Linux && probe.has_pacman && probe.pacman_owns_trix {
-        Method::Pacman
-    } else if probe.has_brew {
-        Method::Brew { upgrade: false }
-    } else if os == Os::Linux && probe.has_pacman {
         Method::Pacman
     } else {
         Method::Tarball { dest: tarball_dest(&probe.exe, &probe.home) }
@@ -245,8 +242,7 @@ fn exe_in_homebrew(exe: &Path) -> bool {
 fn tarball_dest(exe: &Path, home: &Path) -> PathBuf {
     let s = exe.to_string_lossy();
     let dev_build = s.contains("/target/debug/") || s.contains("/target/release/");
-    let under_home = !home.as_os_str().is_empty() && exe.starts_with(home);
-    if !dev_build && under_home && exe.file_name().is_some() {
+    if !dev_build && exe.is_absolute() && exe.file_name().is_some() {
         exe.to_path_buf()
     } else if !home.as_os_str().is_empty() {
         home.join(".local/bin/trix")
@@ -267,7 +263,7 @@ fn find_brew(path: Option<&OsStr>) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-fn command_ok(program: &Path, args: &[&str]) -> bool {
+fn command_ok(program: &Path, args: &[&OsStr]) -> bool {
     Command::new(program)
         .args(args)
         .stdin(Stdio::null())
@@ -278,7 +274,7 @@ fn command_ok(program: &Path, args: &[&str]) -> bool {
 }
 
 /// Probe the running system and build an update plan for `version`.
-/// May run `brew list` or `pacman -Q`, so call off the UI thread.
+/// May run `pacman -Qo`, so call off the UI thread.
 pub fn detect(exe: &Path, version: &str) -> Plan {
     let os = Os::current();
     let canonical = std::fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
@@ -286,11 +282,16 @@ pub fn detect(exe: &Path, version: &str) -> Plan {
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
     let brew = find_brew(path.as_deref());
     let has_brew = brew.is_some();
-    let in_brew = exe_in_homebrew(&canonical) || exe_in_homebrew(exe);
-    let brew_owns_trix = in_brew || brew.as_deref().is_some_and(|b| command_ok(b, &["list", "--formula", "trix"]));
+    let brew_prefix = brew.as_deref().and_then(|b| b.parent()).and_then(|bin| bin.parent());
+    let brew_owns_trix = exe_in_homebrew(&canonical)
+        || exe_in_homebrew(exe)
+        || brew_prefix.is_some_and(|prefix| canonical.starts_with(prefix) && canonical.to_string_lossy().contains("Cellar"));
     let pacman = (os == Os::Linux).then(|| crate::install::find("pacman", path.as_deref())).flatten();
     let has_pacman = pacman.is_some();
-    let pacman_owns_trix = !brew_owns_trix && pacman.as_deref().is_some_and(|p| command_ok(p, &["-Q", "trix"]));
+    let pacman_owns_trix = !brew_owns_trix
+        && pacman
+            .as_deref()
+            .is_some_and(|p| command_ok(p, &[OsStr::new("-Qo"), exe.as_os_str()]) || command_ok(p, &[OsStr::new("-Qo"), canonical.as_os_str()]));
     plan_from(
         &Probe { os: Some(os), exe: canonical, home, has_brew, brew_owns_trix, has_pacman, pacman_owns_trix },
         version,
@@ -308,7 +309,10 @@ pub fn cache_path() -> PathBuf {
 }
 
 pub fn load(path: &Path) -> Option<Cached> {
-    serde_json::from_slice(&std::fs::read(path).ok()?).ok().filter(|c: &Cached| parse_version(&c.latest).is_some())
+    let mut c: Cached = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    let (maj, min, pat) = parse_version(&c.latest)?;
+    c.latest = format!("{maj}.{min}.{pat}");
+    Some(c)
 }
 
 fn store(path: &Path, cached: &Cached) -> Result<(), String> {
@@ -491,6 +495,22 @@ fn linux_term_args(term: &str, script: &str) -> Vec<String> {
     }
 }
 
+/// Create the update script atomically with mode `0700` without following
+/// symlinks, failing if the path already exists.
+fn write_script(path: &Path, contents: &str) -> Result<(), String> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o700)
+        .open(path)
+        .map_err(|e| format!("create update script: {e}"))?;
+    if let Err(e) = file.write_all(contents.as_bytes()) {
+        let _ = std::fs::remove_file(path);
+        return Err(format!("write update script: {e}"));
+    }
+    Ok(())
+}
+
 /// Write a temporary executable script and launch it in a separate OS terminal
 /// window. Returns the terminal's human-readable name on success.
 pub fn launch_in_terminal(plan: &Plan) -> Result<String, String> {
@@ -499,8 +519,7 @@ pub fn launch_in_terminal(plan: &Plan) -> Result<String, String> {
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     let script_path = std::env::temp_dir().join(format!("trix-update-{}-{nanos}.{ext}", std::process::id()));
     let (name, program, args) = terminal_command(&script_path, &env)?;
-    std::fs::write(&script_path, script_contents(plan)).map_err(|e| format!("write update script: {e}"))?;
-    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700)).map_err(|e| format!("chmod update script: {e}"))?;
+    write_script(&script_path, &script_contents(plan))?;
     let mut cmd = Command::new(&program);
     cmd.args(&args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     match cmd.spawn() {
@@ -520,6 +539,7 @@ pub fn launch_in_terminal(plan: &Plan) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     fn tmp(tag: &str) -> PathBuf {
         use std::sync::atomic::{AtomicU32, Ordering};
@@ -573,6 +593,9 @@ mod tests {
         assert!(due(Some(&c), 1000 + DAY, None));
         assert!(!due(Some(&c), 1000 + DAY + 100, Some(1000 + DAY)));
         assert!(due(Some(&c), 1000 + DAY + RETRY, Some(1000 + DAY)));
+        // Hand-edited cache with whitespace or a leading `v` is normalized on load.
+        std::fs::write(&path, r#"{"latest":"  v2.1.3 \n","checked_at":2000}"#).unwrap();
+        assert_eq!(load(&path), Some(Cached { latest: "2.1.3".into(), checked_at: 2000 }));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -592,10 +615,10 @@ mod tests {
             },
             "1.8.0",
         );
-        assert_eq!(p.method, Method::Brew { upgrade: true });
+        assert_eq!(p.method, Method::Brew);
         assert_eq!(p.commands, vec!["brew update && brew upgrade leofle/trix/trix"]);
 
-        // macOS with Homebrew installed, trix not yet managed by brew.
+        // macOS with Homebrew installed, but running a tarball in ~/.local/bin -> replace it, don't install a second copy.
         let p = plan_from(
             &Probe {
                 os: Some(Os::MacOs),
@@ -608,14 +631,15 @@ mod tests {
             },
             "1.8.0",
         );
-        assert_eq!(p.method, Method::Brew { upgrade: false });
-        assert_eq!(p.commands, vec!["brew update && brew install leofle/trix/trix"]);
+        assert_eq!(p.method, Method::Tarball { dest: PathBuf::from("/Users/dev/.local/bin/trix") });
+        assert!(p.commands.iter().any(|c| c.contains("apple-darwin")));
+        assert!(p.commands.iter().any(|c| c.contains("shasum -a 256 -c")));
 
-        // macOS without Homebrew -> tarball verified with shasum.
+        // macOS without Homebrew -> tarball replacing running exe.
         let p = plan_from(
             &Probe {
                 os: Some(Os::MacOs),
-                exe: PathBuf::from("/Users/dev/.local/bin/trix"),
+                exe: PathBuf::from("/usr/local/bin/trix"),
                 home: home.clone(),
                 has_brew: false,
                 brew_owns_trix: false,
@@ -624,9 +648,7 @@ mod tests {
             },
             "1.8.0",
         );
-        assert_eq!(p.method, Method::Tarball { dest: PathBuf::from("/Users/dev/.local/bin/trix") });
-        assert!(p.commands.iter().any(|c| c.contains("apple-darwin")));
-        assert!(p.commands.iter().any(|c| c.contains("shasum -a 256 -c")));
+        assert_eq!(p.method, Method::Tarball { dest: PathBuf::from("/usr/local/bin/trix") });
 
         // Arch/Omarchy Linux where pacman owns trix (even if brew is also installed).
         let p = plan_from(
@@ -658,9 +680,9 @@ mod tests {
             },
             "1.8.0",
         );
-        assert_eq!(p.method, Method::Brew { upgrade: true });
+        assert_eq!(p.method, Method::Brew);
 
-        // Linux with pacman installed and no brew.
+        // Linux with pacman installed, but running a tarball in ~/.local/bin -> replace it, don't install a second copy.
         let p = plan_from(
             &Probe {
                 os: Some(Os::Linux),
@@ -673,9 +695,11 @@ mod tests {
             },
             "1.8.0",
         );
-        assert_eq!(p.method, Method::Pacman);
+        assert_eq!(p.method, Method::Tarball { dest: PathBuf::from("/home/dev/.local/bin/trix") });
+        assert!(p.commands.iter().any(|c| c.contains("unknown-linux-gnu")));
+        assert!(p.commands.iter().any(|c| c.contains("sha256sum -c")));
 
-        // Linux with neither brew nor pacman -> Linux tarball.
+        // Dev build (target/release) falls back to ~/.local/bin/trix.
         let p = plan_from(
             &Probe {
                 os: Some(Os::Linux),
@@ -689,8 +713,6 @@ mod tests {
             "1.8.0",
         );
         assert_eq!(p.method, Method::Tarball { dest: PathBuf::from("/home/dev/.local/bin/trix") });
-        assert!(p.commands.iter().any(|c| c.contains("unknown-linux-gnu")));
-        assert!(p.commands.iter().any(|c| c.contains("sha256sum -c")));
     }
 
     #[test]
@@ -742,12 +764,26 @@ mod tests {
 
     #[test]
     fn script_self_cleans_and_waits_for_enter() {
-        let plan = Plan::for_method("1.8.0", Method::Brew { upgrade: true }, Os::MacOs);
+        let plan = Plan::for_method("1.8.0", Method::Brew, Os::MacOs);
         let script = script_contents(&plan);
         assert!(script.starts_with("#!/usr/bin/env sh\n"));
         assert!(script.contains("rm -f \"$0\""));
         assert!(script.contains("set -e"));
         assert!(script.contains("brew update && brew upgrade leofle/trix/trix"));
         assert!(script.contains("Press Enter to close"));
+    }
+
+    #[test]
+    fn write_script_uses_mode_0700_and_refuses_existing_or_symlink() {
+        let dir = tmp("write-script");
+        let path = dir.join("update.sh");
+        write_script(&path, "#!/bin/sh\necho ok\n").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        assert!(write_script(&path, "overwrite").is_err(), "must fail if file exists");
+        let link = dir.join("link.sh");
+        std::os::unix::fs::symlink(dir.join("target.sh"), &link).unwrap();
+        assert!(write_script(&link, "through-symlink").is_err(), "must not follow symlink");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
