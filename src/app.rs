@@ -4475,7 +4475,7 @@ pub fn broadcast_reaches(a: &Agent, target: BroadcastTarget) -> bool {
     };
     // The state can lag behind the screen: a permission dialog is up before
     // its hook arrives. The trailing Enter would answer it, so look too.
-    by_state && !a.screen_needs_input()
+    by_state && !a.screen_live_prompt()
 }
 
 fn viewport_point<T>(t: &alacritty_terminal::term::Term<T>, r: Rect, x: u16, y: u16) -> Point {
