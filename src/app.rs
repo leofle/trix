@@ -4470,6 +4470,16 @@ impl App {
                     self.toggle_selected(id);
                     return;
                 }
+                // The strip covers the focused pane's title (including its
+                // top-right pin), so check it before pins: clicking "jump"
+                // jumps, and a quick second click mustn't read as a double-click.
+                if let Some(&(_, id)) = self.hits.strip.iter().find(|(r, _)| inside(r)) {
+                    self.last_click = None;
+                    if let Some(i) = self.index_of(id) {
+                        self.set_focus(i);
+                    }
+                    return;
+                }
                 if let Some(&(_, id)) = self.hits.pins.iter().find(|(r, _)| inside(r)) {
                     self.last_click = None;
                     self.toggle_pin(id);
@@ -4479,15 +4489,6 @@ impl App {
                 if let Some(id) = diff {
                     self.last_click = None;
                     self.open_review(id);
-                    return;
-                }
-                // The strip jumps, and its agent's own title takes its place:
-                // a quick second click mustn't read as a double-click there.
-                if let Some(&(_, id)) = self.hits.strip.iter().find(|(r, _)| inside(r)) {
-                    self.last_click = None;
-                    if let Some(i) = self.index_of(id) {
-                        self.set_focus(i);
-                    }
                     return;
                 }
                 if let Some(id) = named {
