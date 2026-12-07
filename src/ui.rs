@@ -661,7 +661,7 @@ fn card_text(f: &mut Frame, app: &App, i: usize, r: Rect, compact: bool, size: S
             Span::styled(trunc(&a.name, name_max), name_style),
         ];
         if a.pinned {
-            line.extend([Span::raw(" "), pin_span(app, true)]);
+            line.extend([Span::raw(" "), pin_span(app)]);
         }
         if dot {
             line.push(Span::styled(" •", Style::new().fg(sc).add_modifier(Modifier::BOLD)));
@@ -691,7 +691,7 @@ fn card_text(f: &mut Frame, app: &App, i: usize, r: Rect, compact: bool, size: S
             Span::styled(trunc(&a.name, name_max), name_style),
         ];
         if a.pinned {
-            line1.extend([Span::raw(" "), pin_span(app, true)]);
+            line1.extend([Span::raw(" "), pin_span(app)]);
         }
         if dot {
             line1.push(Span::styled(" •", Style::new().fg(sc).add_modifier(Modifier::BOLD)));
@@ -713,7 +713,7 @@ fn card_text(f: &mut Frame, app: &App, i: usize, r: Rect, compact: bool, size: S
         Span::styled(trunc(&a.name, name_max), name_style),
     ];
     if a.pinned {
-        line1.extend([Span::raw(" "), pin_span(app, true)]);
+        line1.extend([Span::raw(" "), pin_span(app)]);
     }
     if dot {
         line1.push(Span::styled(" •", Style::new().fg(sc).add_modifier(Modifier::BOLD)));
@@ -858,7 +858,7 @@ fn kind_icon(k: Kind, nerd_font: bool) -> &'static str {
             Kind::OpenCode => "◊",    // U+25CA lozenge
             Kind::Cursor => "▸",      // U+25B8 black right-pointing small triangle
             Kind::Copilot => "⋈",     // U+22C8 bowtie
-            Kind::Muse => "∞",        // U+221E infinity
+            Kind::Muse => "⁂",        // U+2042 asterism (East Asian Neutral)
             Kind::Gemini => "✦",      // U+2726 black four-pointed star
             Kind::Antigravity => "∆", // U+2206 increment
             Kind::Amp => "&",         // U+0026 ampersand
@@ -989,24 +989,24 @@ fn pin_glyph(app: &App) -> &'static str {
 }
 
 /// Where a pane's pin is: in the top-right corner ("⚲ ─╮" or " ─╮", 2 cells
-/// covering the glyph and its trailing space).
+/// covering the glyph and its trailing space). Needs width >= 6 so the 4-cell
+/// right title (" ⚲ ─") fits inside the two corner columns.
 fn pin_rect(pane: Rect) -> Rect {
-    if pane.width < 5 {
+    if pane.width < 6 {
         Rect { x: pane.right().saturating_sub(2), y: pane.y, width: 0, height: 1 }
     } else {
         Rect { x: pane.right() - 4, y: pane.y, width: 2, height: 1 }
     }
 }
 
-fn pin_span(app: &App, pinned: bool) -> Span<'static> {
-    let style = Style::new().fg(PIN_RED);
-    Span::styled(pin_glyph(app), if pinned { style.add_modifier(Modifier::BOLD) } else { style })
+fn pin_span(app: &App) -> Span<'static> {
+    Span::styled(pin_glyph(app), Style::new().fg(PIN_RED).add_modifier(Modifier::BOLD))
 }
 
 /// How much of a pane's title fits. The parts go in this order as the
 /// pane narrows: what the agent is doing, the folder, the word "pinned",
-/// the diff, the branch. The name goes last, cut short with an ellipsis,
-/// so every pane still says whose it is.
+/// the diff, the branch, wide spacing, and the kind pill. The name goes
+/// last, cut short with an ellipsis, so every pane still says whose it is.
 #[derive(Clone, Copy, PartialEq, Debug)]
 struct TitleFit {
     activity: bool,
@@ -1014,21 +1014,25 @@ struct TitleFit {
     pinned_word: bool,
     diff: bool,
     branch: bool,
+    wide_gap: bool,
+    pill: bool,
     /// The widest the name may be, or None for all of it.
     name: Option<usize>,
 }
 
 impl TitleFit {
     /// Every level from all of it to the least, before cutting the name.
-    const LEVELS: [TitleFit; 6] = {
-        let all = TitleFit { activity: true, cwd: true, pinned_word: true, diff: true, branch: true, name: None };
+    const LEVELS: [TitleFit; 8] = {
+        let all = TitleFit { activity: true, cwd: true, pinned_word: true, diff: true, branch: true, wide_gap: true, pill: true, name: None };
         [
             all,
             TitleFit { activity: false, ..all },
             TitleFit { activity: false, cwd: false, ..all },
             TitleFit { activity: false, cwd: false, pinned_word: false, ..all },
             TitleFit { activity: false, cwd: false, pinned_word: false, diff: false, ..all },
-            TitleFit { activity: false, cwd: false, pinned_word: false, diff: false, branch: false, name: None },
+            TitleFit { activity: false, cwd: false, pinned_word: false, diff: false, branch: false, ..all },
+            TitleFit { activity: false, cwd: false, pinned_word: false, diff: false, branch: false, wide_gap: false, ..all },
+            TitleFit { activity: false, cwd: false, pinned_word: false, diff: false, branch: false, wide_gap: false, pill: false, name: None },
         ]
     };
 }
@@ -1036,28 +1040,10 @@ impl TitleFit {
 /// A pane's title, left part and right part, fitted to a pane `width`
 /// wide. `compact` leaves out the activity and folder whatever the width.
 fn pane_title(app: &App, a: &Agent, border: Color, width: u16, compact: bool, t: &Theme) -> (TLine<'static>, TLine<'static>) {
-    let build = |fit: TitleFit| {
-        let (g, gs) = glyph(app, a.state);
-        let name = match fit.name {
-            Some(w) => trunc(&a.name, w),
-            None => a.name.clone(),
-        };
-        let mut left = vec![
-            Span::styled("─ ", Style::new().fg(border)),
-            kind_pill(t, a.kind, t.bg, app.config.ui.nerd_font),
-            Span::raw(" "),
-            Span::styled(name, Style::new().fg(t.fg_bright).add_modifier(Modifier::BOLD)),
-            Span::raw("  "),
-            Span::styled(g, gs),
-            Span::raw(" "),
-        ];
-        if fit.activity && !compact && !a.activity.is_empty() {
-            left.push(Span::styled(
-                trunc(&a.activity, 60),
-                Style::new().fg(if a.state == State::Blocked { t.red } else { t.dim }),
-            ));
-            left.push(Span::raw(" "));
-        }
+    let (g, gs) = glyph(app, a.state);
+    // The corners take a column each.
+    let room = width.saturating_sub(2) as usize;
+    let pin_right = |fit: TitleFit| {
         let mut right = vec![];
         if fit.cwd && !compact {
             right.push(Span::styled(format!(" {}", tilde(&a.cwd)), Style::new().fg(t.dim)));
@@ -1078,16 +1064,39 @@ fn pane_title(app: &App, a: &Agent, border: Color, width: u16, compact: bool, t:
             if fit.pinned_word {
                 right.push(Span::styled("pinned ", Style::new().fg(PIN_RED)));
             }
-            right.push(pin_span(app, true));
+            right.push(pin_span(app));
         } else {
             right.push(Span::styled(pin_glyph(app), Style::new().fg(t.muted)));
         }
         right.push(Span::raw(" "));
         right.push(Span::styled("─", Style::new().fg(border)));
-        (TLine::from(left), TLine::from(right))
+        TLine::from(right)
     };
-    // The corners take a column each.
-    let room = width.saturating_sub(2) as usize;
+    let build = |fit: TitleFit| {
+        let name = match fit.name {
+            Some(w) => trunc(&a.name, w),
+            None => a.name.clone(),
+        };
+        let mut left = vec![Span::styled("─ ", Style::new().fg(border))];
+        if fit.pill {
+            left.push(kind_pill(t, a.kind, t.bg, app.config.ui.nerd_font));
+            left.push(Span::raw(" "));
+        }
+        left.push(Span::styled(name, Style::new().fg(t.fg_bright).add_modifier(Modifier::BOLD)));
+        left.push(Span::raw(if fit.wide_gap { "  " } else { " " }));
+        left.push(Span::styled(g, gs));
+        if fit.wide_gap {
+            left.push(Span::raw(" "));
+        }
+        if fit.activity && !compact && !a.activity.is_empty() {
+            left.push(Span::styled(
+                trunc(&a.activity, 60),
+                Style::new().fg(if a.state == State::Blocked { t.red } else { t.dim }),
+            ));
+            left.push(Span::raw(" "));
+        }
+        (TLine::from(left), pin_right(fit))
+    };
     let fits = |(l, r): &(TLine, TLine)| l.width() + r.width() <= room;
     for fit in TitleFit::LEVELS {
         let title = build(fit);
@@ -1095,11 +1104,25 @@ fn pane_title(app: &App, a: &Agent, border: Color, width: u16, compact: bool, t:
             return title;
         }
     }
-    // Even the name alone is too wide: cut it to what's left.
+    // Even with the pill dropped, the name doesn't fit whole: cut the name so
+    // left + right never exceed `room` (keeping the status glyph and pin intact).
     let least = TitleFit::LEVELS[TitleFit::LEVELS.len() - 1];
-    let (l, r) = build(least);
-    let over = (l.width() + r.width()).saturating_sub(room);
-    build(TitleFit { name: Some(a.name.width().saturating_sub(over).max(1)), ..least })
+    if width < 6 {
+        let left = if room >= 1 { TLine::from(Span::styled(g, gs)) } else { TLine::default() };
+        return (left, TLine::default());
+    }
+    if room >= 9 {
+        return build(TitleFit { name: Some(room - 8), ..least });
+    }
+    // Pane width 6..=10 (room 4..=8): keep the 4-cell right pin and whatever of
+    // the left fits beside it without overwriting the status glyph.
+    let right = pin_right(least);
+    let left = match room {
+        7..=8 => TLine::from(vec![Span::styled("─ ", Style::new().fg(border)), Span::styled(g, gs)]),
+        5..=6 => TLine::from(Span::styled(g, gs)),
+        _ => TLine::default(),
+    };
+    (left, right)
 }
 
 fn pane_block<'a>(app: &App, a: &Agent, focused: bool, width: u16, compact: bool, t: &Theme) -> Block<'a> {
@@ -2684,12 +2707,13 @@ fn setting_value(app: &App, s: &Settings, row: Row, t: &Theme) -> Vec<Span<'stat
         Row::NerdFont => {
             let nf = app.config.ui.nerd_font;
             let sep = if nf { "  " } else { " " };
+            let bg = if s.sel == row { t.surface_hi } else { t.surface };
             let mut v = vec![
-                Span::styled(kind_icon(Kind::Claude, nf), Style::new().fg(kind_icon_fg(t, Kind::Claude, t.surface))),
+                Span::styled(kind_icon(Kind::Claude, nf), Style::new().fg(kind_icon_fg(t, Kind::Claude, bg))),
                 Span::raw(sep),
-                Span::styled(kind_icon(Kind::Gemini, nf), Style::new().fg(kind_icon_fg(t, Kind::Gemini, t.surface))),
+                Span::styled(kind_icon(Kind::Gemini, nf), Style::new().fg(kind_icon_fg(t, Kind::Gemini, bg))),
                 Span::raw(sep),
-                pin_span(app, true),
+                pin_span(app),
                 Span::raw("  "),
             ];
             v.extend(toggle(nf));
@@ -4539,7 +4563,7 @@ mod tests {
             assert!(wide.contains(&format!(" {claude}  {name}")), "{name} and its pill at 140:\n{wide}");
         }
         assert!(wide.contains("main +5 −1"), "branch and diff at 140:\n{wide}");
-        // Narrower: the kind and the branch go, never the name.
+        // Narrower: the branch, diff, and kind pill go before the name.
         for (w, h) in [(80, 24), (60, 12), (50, 12)] {
             let text = grid_screen(&mut app, w, h);
             for name in ["claude-1", "claude-2", "codex-1", "shell-1"] {
@@ -4547,8 +4571,8 @@ mod tests {
             }
         }
         // Too narrow for even the name: it's cut short, not dropped.
-        let tiny = grid_screen(&mut app, 42, 12);
-        assert!(tiny.contains("claud…") || tiny.contains("clau…") || tiny.contains("cla…"), "cut names at 42:\n{tiny}");
+        let tiny = grid_screen(&mut app, 30, 12);
+        assert!(tiny.contains("claud…") || tiny.contains("clau…") || tiny.contains("cla…"), "cut names at 30:\n{tiny}");
         for a in &app.agents {
             a.shutdown();
         }
@@ -5058,6 +5082,7 @@ mod tests {
                 if !nerd_font {
                     let ch = icon.chars().next().unwrap();
                     assert_eq!(icon.chars().count(), 1, "{k:?} plain icon should be one char");
+                    assert_eq!(unicode_width::UnicodeWidthChar::width_cjk(ch), Some(1), "{k:?} plain icon must not be East Asian Ambiguous");
                     let cp = ch as u32;
                     assert!(cp <= 0xFFFF, "{k:?} plain icon U+{cp:04X} must be BMP");
                     assert!(!(0xE000..=0xF8FF).contains(&cp), "{k:?} plain icon U+{cp:04X} must not be PUA");
@@ -5165,7 +5190,7 @@ mod tests {
             let (app_c, buf_c) = make(nerd_font, true, false);
             let auth_c = app_c.hits.cards[1].0;
             let line_c = row_text(&buf_c, auth_c, 0);
-            assert!(line_c.contains(&format!("2  {claude}  auth")) || line_c.contains(claude), "{line_c:?}");
+            assert!(line_c.contains(&format!("2  {claude}  auth")), "{line_c:?}");
             assert_eq!(buf_c[(auth_c.x + 5, auth_c.y)].symbol(), claude);
             assert!(line_c.contains('▲'), "{line_c:?}");
             for a in &app_c.agents { a.shutdown(); }
@@ -5227,8 +5252,9 @@ mod tests {
             assert!(pinned_row.contains(&format!("pinned {want_pin}")), "{pinned_row:?}");
             assert_eq!(buf[(pin_r.x, pin_r.y)].symbol(), want_pin, "pin stays at exact hit x when pinned");
 
-            // Narrow widths (grid tile, tight split, very narrow, tiny): pill, status, and right pin survive cleanly.
-            for w in [52u16, 32, 24, 18] {
+            // Narrow widths: keep pill + name + status + pin while they fit, then drop
+            // the pill so the name, status glyph, and right pin never overwrite each other.
+            for w in [52u16, 32, 24, 20] {
                 let mut narrow = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, 8)).unwrap();
                 app.sidebar = false;
                 narrow.draw(|f| draw(f, &mut app)).unwrap();
@@ -5237,10 +5263,60 @@ mod tests {
                 let tr = app.hits.titles[0].0;
                 let line: String = (tr.x..tr.right()).map(|x| b[(x, tr.y)].symbol()).collect();
                 assert_eq!(b[(pr.x, pr.y)].symbol(), want_pin, "pin at hit rect at width {w} (nf={nerd_font}): {line:?}");
-                assert!(line.contains(claude) && line.contains('▲'), "pill & status at width {w}: {line:?}");
+                assert!(line.contains(claude) && line.contains("auth") && line.contains('▲'), "pill, name & status at width {w}: {line:?}");
+            }
+            // Ultra-narrow pane widths (16, 15, 14, 13, 12): pill drops, name & status & pin all stay intact.
+            for (w, want_name) in [(18u16, "auth"), (17, "auth"), (16, "auth"), (15, "au…"), (14, "a…")] {
+                let mut narrow = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, 8)).unwrap();
+                app.sidebar = false;
+                narrow.draw(|f| draw(f, &mut app)).unwrap();
+                let b = narrow.backend().buffer();
+                let (pr, _) = app.hits.pins[0];
+                let tr = app.hits.titles[0].0;
+                let line: String = (tr.x..tr.right()).map(|x| b[(x, tr.y)].symbol()).collect();
+                assert_eq!(b[(pr.x, pr.y)].symbol(), want_pin, "pin at hit rect at width {w} (nf={nerd_font}): {line:?}");
+                assert!(line.contains(want_name) && line.contains('▲'), "name & status intact at width {w}: {line:?}");
             }
             for a in &app.agents { a.shutdown(); }
         }
+    }
+
+    #[test]
+    fn clicking_jump_on_attention_strip_jumps_instead_of_pinning() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(tx, "/nonexistent.sock".into(), Default::default(), "/bin/true".into(), crate::session::Out::default());
+        app.pending_restore = None;
+        let mut a0 = crate::agent::test_agent(Kind::Claude);
+        a0.id = 1;
+        a0.name = "main".into();
+        a0.set_state(State::Working, false);
+        let mut a1 = crate::agent::test_agent(Kind::Codex);
+        a1.id = 2;
+        a1.name = "auth".into();
+        a1.activity = "approve Bash cargo test".into();
+        a1.set_state(State::Blocked, false);
+        app.agents.extend([a0, a1]);
+        app.focus = 0;
+        app.strip = Some((2, std::time::Instant::now() - std::time::Duration::from_secs(1)));
+
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(110, 12)).unwrap();
+        term.draw(|f| draw(f, &mut app)).unwrap();
+        let (strip_r, strip_id) = app.hits.strip.expect("attention strip shown");
+        assert_eq!(strip_id, 2);
+        let (pin_r, pin_id) = app.hits.pins[0];
+        assert_eq!(pin_id, 1);
+        assert!(pin_r.x >= strip_r.x && pin_r.x < strip_r.right() && pin_r.y == strip_r.y, "right end of strip overlaps pin_rect");
+
+        // Clicking at the right end of the strip ("jump", over pin_rect) jumps rather than pins.
+        app.handle(AppEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: pin_r.x,
+            row: pin_r.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert_eq!(app.focus, 1, "clicking right end of strip jumps to blocked agent");
+        assert!(!app.agents[0].pinned, "clicking strip must not toggle focused pane's pin");
+        for a in &app.agents { a.shutdown(); }
     }
 
     #[test]
@@ -5327,15 +5403,23 @@ mod tests {
         let (tx, _rx) = std::sync::mpsc::channel();
         let mut app = App::new(tx, "/nonexistent.sock".into(), Default::default(), "/bin/true".into(), crate::session::Out::default());
         app.pending_restore = None;
-        let s = Settings { sel: Row::NerdFont, theme: String::new(), files: [None, None], strip: None, picker: None };
-        let t = app.theme.clone();
-        for nerd_font in [false, true] {
-            app.config.ui.nerd_font = nerd_font;
-            let text: String = setting_value(&app, &s, Row::NerdFont, &t).into_iter().map(|sp| sp.content.into_owned()).collect();
-            assert!(text.contains(kind_icon(Kind::Claude, nerd_font)), "Claude preview in {text:?}");
-            assert!(text.contains(kind_icon(Kind::Gemini, nerd_font)), "Gemini preview in {text:?}");
-            assert!(text.contains(if nerd_font { PIN_NERD } else { PIN }), "pin preview in {text:?}");
-            assert!(text.ends_with(if nerd_font { "on" } else { "off" }), "toggle state in {text:?}");
+        for sel in [Row::Theme, Row::NerdFont] {
+            let s = Settings { sel, theme: String::new(), files: [None, None], strip: None, picker: None };
+            for (_, _, toml) in crate::theme::SHIPPED {
+                let t = crate::theme::from_toml(toml);
+                let bg = if sel == Row::NerdFont { t.surface_hi } else { t.surface };
+                for nerd_font in [false, true] {
+                    app.config.ui.nerd_font = nerd_font;
+                    let spans = setting_value(&app, &s, Row::NerdFont, &t);
+                    assert_eq!(spans[0].style.fg, Some(kind_icon_fg(&t, Kind::Claude, bg)));
+                    assert_eq!(spans[2].style.fg, Some(kind_icon_fg(&t, Kind::Gemini, bg)));
+                    let text: String = spans.into_iter().map(|sp| sp.content.into_owned()).collect();
+                    assert!(text.contains(kind_icon(Kind::Claude, nerd_font)), "Claude preview in {text:?}");
+                    assert!(text.contains(kind_icon(Kind::Gemini, nerd_font)), "Gemini preview in {text:?}");
+                    assert!(text.contains(if nerd_font { PIN_NERD } else { PIN }), "pin preview in {text:?}");
+                    assert!(text.ends_with(if nerd_font { "on" } else { "off" }), "toggle state in {text:?}");
+                }
+            }
         }
     }
 }
