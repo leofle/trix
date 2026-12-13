@@ -656,7 +656,7 @@ impl App {
             }
             while let Some(t) = m.ready() {
                 let task = t.step.id.clone();
-                let name = format!("{}-{}-{}", m.id, crate::app::slug(&task), &sequence()[..5]);
+                let name = format!("{}-{}", crate::app::slug(&task), &sequence()[..5]);
                 let base = m.dependencies(t).into_iter().next().unwrap_or_else(|| m.base.clone());
                 let kind = match provider(t.step.agent.as_ref().unwrap_or(&m.agent)) {
                     Ok(k) => k,
