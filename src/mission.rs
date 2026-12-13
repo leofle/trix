@@ -635,6 +635,7 @@ impl App {
                     && !t.checking
                     && (!paused || t.pane.is_some())
                     && live.is_none_or(|a| a.state == State::Exited)
+                    && !self.saved_unopened().any(|a| a.name == t.name && Some(&a.cwd) == t.folder.as_ref())
                 {
                     t.fail("Pane closed before reporting. Retry to start a fresh attempt.".into());
                     notices.push(format!("{} exited before reporting", t.name));

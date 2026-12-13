@@ -629,3 +629,23 @@ fn failed_approval_rolls_back_and_can_be_retried_without_restart() {
     w.run(&approve);
     until(|| w.root.join("launched").exists());
 }
+
+#[test]
+fn mission_resume_keeps_a_worker_still_in_the_restore_offer() {
+    let mut w = disposable("restore-worker");
+    w.repo("shop");
+    w.start("shop");
+    fake_codex(&w, r#"touch "$HOME/working"; exec sleep 30"#);
+    fs::write(w.root.join("jobs.toml"), "[[task]]\nid='check'\nprompt='Check'\n").unwrap();
+    let id = w.run(&["-s", "shop", "mission", "start", "Check", "--file", "jobs.toml", "--agent", "codex"]).trim().to_owned();
+    w.run(&["-s", "shop", "mission", "approve", &id]);
+    until(|| w.root.join("working").exists());
+    w.run(&["-s", "shop", "kill"]);
+    w.start("shop");
+    let ls: serde_json::Value = serde_json::from_str(&w.run(&["-s", "shop", "ls", "--json"])).unwrap();
+    assert_eq!(ls["pending_restore"][0]["name"], mission(&w, &id)["tasks"][0]["name"]);
+    w.run(&["-s", "shop", "mission", "resume", &id]);
+    let resumed = mission(&w, &id);
+    assert_eq!(resumed["paused"], false);
+    assert_eq!(resumed["tasks"][0]["status"], "running");
+}

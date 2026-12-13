@@ -1165,6 +1165,8 @@ impl App {
         }
         self.toast(msg, kind);
         self.release_unheld_ports();
+        // Reconnect assignments before a restored worker can report.
+        self.drive_missions();
     }
 
     /// A holder this server didn't take on (from a newer trix) is an agent
