@@ -450,11 +450,11 @@ after=["api","ui"]
         &w,
         r#"
 exec >> "$HOME/run.log" 2>&1
-id=${TRIX_AGENT_NAME%%-*}
-key=${TRIX_AGENT_NAME#*-}
-key=${key%-*}
-echo "$key $PWD"
 for last do :; done
+id=${last#*Trix mission }
+id=${id%%.*}
+key=${TRIX_AGENT_NAME%-*}
+echo "$key $PWD"
 printf '%s' "$last" > "$HOME/$key.prompt"
 mission() { "$TEST_TRIX" mission "$@"; }
 git config user.email test@example.org
@@ -489,7 +489,9 @@ esac
     w.start("shop");
     let id = w.run(&["-s", "shop", "mission", "start", "Build widgets", "--agent", "codex"]).trim().to_string();
     until(|| w.root.join("proposed").is_file());
-    assert_eq!(mission(&w, &id)["phase"], "review");
+    let proposed = mission(&w, &id);
+    assert_eq!(proposed["phase"], "review");
+    assert!(proposed["planner"]["name"].as_str().unwrap().starts_with("planner-"));
     assert!(!w.root.join("api.active").exists());
     let exported = w.run(&["-s", "shop", "mission", "export", &id]);
     assert!(exported.contains("Build API"));
@@ -531,7 +533,9 @@ fn mission_workflows_remain_private_and_retries_keep_old_work() {
     fake_codex(
         &w,
         r#"
-id=${TRIX_AGENT_NAME%%-*}
+for last do :; done
+id=${last#*Trix mission }
+id=${id%%.*}
 if [ ! -e "$HOME/first" ]; then
   touch "$HOME/first"
   echo "draft" > draft.txt
@@ -553,6 +557,13 @@ fi
     w.run(&["-s", "shop", "mission", "retry", &id, "check"]);
     until(|| mission(&w, &id)["phase"] == "complete");
     let after = mission(&w, &id);
+    for attempt in [&before, &after] {
+        let name = attempt["tasks"][0]["name"].as_str().unwrap();
+        let suffix = name.strip_prefix("check-").expect("pane name starts with its task ID");
+        assert_eq!(suffix.len(), 5);
+        assert!(suffix.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+    assert_ne!(after["tasks"][0]["name"], before["tasks"][0]["name"]);
     assert_ne!(after["tasks"][0]["folder"], before["tasks"][0]["folder"]);
     assert!(first.join("draft.txt").is_file());
     assert!(w.delete("shop", false, "shop").status.success());
