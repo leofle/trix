@@ -639,6 +639,7 @@ struct Listing {
 /// A `trix ls --json` reply, read. `None`: not one.
 fn parse_listing(reply: &str) -> Option<Listing> {
     let reply: crate::control::Reply = serde_json::from_str(reply).ok()?;
+    if reply.code != 0 { return None; }
     let list: serde_json::Value = serde_json::from_str(&reply.out).ok()?;
     let path = |v: &serde_json::Value, key: &str| v.get(key).and_then(|c| c.as_str()).map(PathBuf::from);
     let folders = list.get("agents")?.as_array()?.iter().chain(list.get("pending_checkouts").and_then(|v| v.as_array()).into_iter().flatten());
@@ -786,14 +787,17 @@ fn gather_sessions(me: &str, occupancy_only: bool) -> Elsewhere {
         let req = if *protected { crate::control::Request::Occupied } else { crate::control::Request::List { json: true } };
         (s.clone(), ClientMsg::Control { protocol: crate::control::CONTROL, from: None, req })
     }).collect();
-    let answers = peers.into_iter().zip(crate::session::ask_many(requests))
-        .map(|((s, protected), reply)| {
+    // Only internal project cleanup can use the pre-1.8 listing fallback.
+    // Pane requests across project boundaries must stay occupancy-only.
+    let fallback: Option<fn() -> ClientMsg> = if occupancy_only { Some(|| crate::list_request(None)) } else { None };
+    let answers = peers.into_iter().zip(crate::session::ask_many_or(requests, fallback))
+        .map(|((s, protected), (reply, legacy))| {
             let answer = match reply {
-                Ok(Some(text)) if protected => serde_json::from_str::<crate::control::Reply>(&text).ok().filter(|r| r.code == 0)
+                Ok(Some(text)) if protected && !legacy => serde_json::from_str::<crate::control::Reply>(&text).ok().filter(|r| r.code == 0)
                     .and_then(|r| serde_json::from_str(&r.out).ok()).map_or(Answer::Silent, Answer::Protected),
                 Ok(Some(text)) => {
                     let mut listing = parse_listing(&text);
-                    if private(&s) && let Some(l) = &mut listing {
+                    if (legacy || private(&s)) && let Some(l) = &mut listing {
                         for (name, _) in &mut l.agents { *name = "another agent".into(); }
                         for (name, _) in l.pending.iter_mut().flatten() { *name = "another agent".into(); }
                     }

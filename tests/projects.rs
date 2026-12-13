@@ -328,7 +328,12 @@ fn cleanup_batches_the_first_check_but_rechecks_each_removal() {
             let (stream, request) = accept(&peer);
             assert!(request.contains("Occupied"), "{request}");
             // A peer disconnects just as we check the first removal.
-            if i != 1 {
+            if i == 1 {
+                drop(stream);
+                let (retry, request) = accept(&peer);
+                assert!(request.contains("List"), "{request}");
+                drop(retry);
+            } else {
                 reply(stream, "[]");
             }
         }
@@ -358,4 +363,50 @@ fn listing_queries_peers_concurrently_in_session_order() {
     let rows: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!(rows[0]["session"], "first");
     assert_eq!(rows[1]["session"], "last");
+}
+
+#[test]
+fn unanswered_session_is_not_reported_as_stopped() {
+    use std::process::Stdio;
+    let w = disposable("silent");
+    w.run(&["project", "ls"]);
+    let peer = listen(&w, "busy");
+    let list = w.command(&["-s", "busy", "ls"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    // Receive both requests but return no listing.
+    drop(accept(&peer));
+    drop(accept(&peer));
+    let result = list.wait_with_output().unwrap();
+    let err = String::from_utf8(result.stderr).unwrap();
+    assert!(result.status.success(), "{err}");
+    assert_eq!(err.trim(), "trix: session 'busy' didn't answer");
+    assert!(result.stdout.is_empty());
+}
+
+#[test]
+fn cleanup_checks_pre_1_8_sessions_that_only_understand_list() {
+    let mut w = disposable("legacy");
+    let trees = w.repo("shop").join(".trix/worktrees");
+    w.start("shop");
+    for name in ["free", "busy"] {
+        w.run(&["-s", "shop", "spawn", "shell", "--worktree", "--name", name]);
+    }
+    w.run(&["-s", "shop", "kill"]);
+    let peer = listen(&w, "old");
+    let listing = serde_json::json!({"agents":[{"name":"private-name", "cwd":trees.join("busy")}]}).to_string();
+    let server = std::thread::spawn(move || {
+        // Initial batch, then the fresh check for the free tree.
+        for _ in 0..2 {
+            let (stream, request) = accept(&peer);
+            assert!(request.contains("Occupied"), "{request}");
+            drop(stream);
+            let (stream, request) = accept(&peer);
+            assert!(request.contains("List"), "{request}");
+            reply(stream, &listing);
+        }
+    });
+    let out = w.delete("shop", false, "shop");
+    server.join().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(!trees.join("free").exists() && trees.join("busy/.git").exists());
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("private-name"));
 }

@@ -955,17 +955,21 @@ type Answer = Result<Option<String>, ()>;
 /// A missing socket is different from a running session that couldn't
 /// answer. In particular a cleanup must never treat the latter as idle.
 pub fn ask(session: &str, msg: &ClientMsg) -> Answer {
+    ask_once(session, msg).map_err(|_| ())
+}
+
+fn ask_once(session: &str, msg: &ClientMsg) -> io::Result<Option<String>> {
     let mut s = match UnixStream::connect(control_path_for(session)) {
         Ok(s) => s,
         Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => return Ok(None),
-        Err(_) => return Err(()),
+        Err(e) => return Err(e),
     };
-    s.set_write_timeout(Some(QUERY_WAIT)).map_err(|_| ())?;
-    send_msg(&mut s, msg).map_err(|_| ())?;
-    s.set_read_timeout(Some(QUERY_WAIT)).map_err(|_| ())?;
-    match read_frame(&mut s) {
-        Ok((TEXT, p)) => Ok(Some(String::from_utf8_lossy(&p).into_owned())),
-        _ => Err(()),
+    s.set_write_timeout(Some(QUERY_WAIT))?;
+    send_msg(&mut s, msg)?;
+    s.set_read_timeout(Some(QUERY_WAIT))?;
+    match read_frame(&mut s)? {
+        (TEXT, p) => Ok(Some(String::from_utf8_lossy(&p).into_owned())),
+        _ => Err(io::ErrorKind::InvalidData.into()),
     }
 }
 
@@ -973,6 +977,12 @@ pub fn ask(session: &str, msg: &ClientMsg) -> Answer {
 /// give the entire batch one deadline, even when several servers are busy.
 /// Unstarted and unanswered requests stay errors, never "no server".
 pub fn ask_many(requests: Vec<(String, ClientMsg)>) -> Vec<Answer> {
+    ask_many_or(requests, None).into_iter().map(|(answer, _)| answer).collect()
+}
+
+/// The flag marks replies to the fallback. Old servers close the socket on
+/// an unknown request. Retry only that case, within the same batch deadline.
+pub fn ask_many_or(requests: Vec<(String, ClientMsg)>, fallback: Option<fn() -> ClientMsg>) -> Vec<(Answer, bool)> {
     let n = requests.len();
     if n == 0 { return Vec::new(); }
     let deadline = Instant::now() + QUERY_WAIT;
@@ -983,12 +993,20 @@ pub fn ask_many(requests: Vec<(String, ClientMsg)>) -> Vec<Answer> {
         let _ = std::thread::Builder::new().name("trix-query".into()).spawn(move || {
             while Instant::now() < deadline {
                 let Some((i, (name, msg))) = jobs.lock().unwrap().next() else { break };
-                if tx.send((i, ask(&name, &msg))).is_err() { break; }
+                let result = match (ask_once(&name, &msg), fallback) {
+                    (Err(e), Some(retry)) if matches!(e.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset) => {
+                        // A server was there. Even a missing socket now is inconclusive.
+                        let answer = match ask(&name, &retry()) { Ok(None) => Err(()), other => other };
+                        (answer, true)
+                    }
+                    (answer, _) => (answer.map_err(|_| ()), false),
+                };
+                if tx.send((i, result)).is_err() { break; }
             }
         });
     }
     drop(tx);
-    let mut answers = vec![Err(()); n];
+    let mut answers = vec![(Err(()), false); n];
     while let Ok((i, answer)) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
         answers[i] = answer;
     }

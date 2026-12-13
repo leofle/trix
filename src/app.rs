@@ -5152,19 +5152,22 @@ impl GitPoll {
         if let Some(info) = self.folders.get(dir) {
             return info.clone();
         }
+        let branch_of = |dir: &Path| {
+            let branch = git(dir, &["branch", "--show-current"])?;
+            if branch.is_empty() { git(dir, &["rev-parse", "--short", "HEAD"]) } else { Some(branch) }
+        };
         let info = match git(dir, &["rev-parse", "--show-toplevel"]) {
             Some(root) => {
                 let root = PathBuf::from(root);
                 let root = root.canonicalize().unwrap_or(root);
                 self.checkouts.entry(root).or_insert_with_key(|top| {
-                    let branch = git(top, &["branch", "--show-current"])
-                        .filter(|b| !b.is_empty())
-                        .or_else(|| git(top, &["rev-parse", "--short", "HEAD"]));
+                    let branch = branch_of(top);
                     let diff = branch.as_ref().and_then(|_| diff_at(top));
                     (branch, diff)
                 }).clone()
             }
-            None => (None, None),
+            // Bare repositories have a branch but no working tree to scan.
+            None => (branch_of(dir), None),
         };
         self.folders.insert(dir.to_owned(), info.clone());
         info
@@ -8135,6 +8138,15 @@ mod tests {
         assert_eq!(poll.checkouts.len(), 3);
         assert_ne!(GitPoll::default().info(&sub).1, main.1, "a new cycle sees the new file");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn git_poll_keeps_the_branch_without_a_diff_in_a_bare_repo() {
+        let bare = std::env::temp_dir().join(format!("trix-bare-{}.git", std::process::id()));
+        std::fs::create_dir(&bare).unwrap();
+        git_out(&bare, &["init", "--bare", "-q", "-b", "bare-branch"]);
+        assert_eq!(GitPoll::default().info(&bare), (Some("bare-branch".into()), None));
+        let _ = std::fs::remove_dir_all(bare);
     }
 
     #[test]

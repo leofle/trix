@@ -508,7 +508,11 @@ fn main() -> anyhow::Result<()> {
                         running.push(n.clone());
                     }
                     Ok(None) => left.extend(session::left_running(n).map(|note| (n, note))),
-                    Err(()) => eprintln!("trix: session '{n}' didn't answer"),
+                    Err(()) => {
+                        // An unanswered request isn't evidence the server stopped.
+                        running.push(n.clone());
+                        eprintln!("trix: session '{n}' didn't answer");
+                    }
                 }
             }
             // Stopped sessions whose saved workspace still holds worktrees:
@@ -519,7 +523,7 @@ fn main() -> anyhow::Result<()> {
             } else {
                 None
             };
-            if texts.is_empty() {
+            if running.is_empty() {
                 // Says so of this session itself.
                 left.retain(|(n, _)| *n != session::name());
             }
@@ -530,7 +534,7 @@ fn main() -> anyhow::Result<()> {
                     eprintln!("trix: session '{n}': {note}");
                 }
             }
-            if texts.is_empty() {
+            if running.is_empty() {
                 eprintln!("{}", missing());
                 if let Some(f) = footer {
                     print!("{f}");
