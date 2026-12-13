@@ -1,4 +1,5 @@
 //! Exercise real servers and a real pane, in a private runtime and home.
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 use std::{fs, path::PathBuf};
@@ -17,7 +18,7 @@ impl Workspace {
             .current_dir(&self.root)
             .args(args)
             .env("HOME", &self.root)
-            .env("PATH", "/usr/bin:/bin")
+            .env("PATH", format!("{}/bin:/usr/bin:/bin", self.root.display()))
             .env("SHELL", "/bin/sh")
             .env("XDG_RUNTIME_DIR", &self.root)
             .env("TEST_TRIX", TRIX);
@@ -213,4 +214,148 @@ fn deleting_a_saved_project_never_recurses_through_a_dirty_worktree() {
     assert!(w.delete("saved", false, "saved").status.success());
     assert!(!snapshot.exists());
     assert_eq!(fs::read_to_string(note).unwrap(), "draft");
+}
+
+/// Hold a real checkout at a gate. Success depends on responding before
+/// the gate opens, not on the speed of the machine running the suite.
+#[test]
+fn pending_checkout_does_not_block_requests_or_allow_duplicate_launches() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+    let mut w = disposable("pending");
+    let repo = w.repo("shop");
+    let bin = w.root.join("bin");
+    fs::create_dir(&bin).unwrap();
+    fs::write(
+        bin.join("git"),
+        r#"#!/bin/sh
+case "$*" in
+  *"worktree add"*)
+    touch "$HOME/started"
+    n=0
+    while [ ! -e "$HOME/go" ]; do
+      n=$((n+1))
+      [ "$n" -lt 200 ] || exit 1
+      sleep 0.05
+    done ;;
+esac
+exec /usr/bin/git "$@"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(bin.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
+    w.start("shop");
+    let args = ["-s", "shop", "spawn", "shell", "--worktree", "--name", "checkout"];
+    let mut spawn = w.command(&args).stdout(Stdio::piped()).spawn().unwrap();
+    until(|| w.root.join("started").exists());
+    let status = w.run(&["-s", "shop", "ls", "--json"]);
+    let status: serde_json::Value = serde_json::from_str(&status).unwrap();
+    assert!(status["agents"].as_array().unwrap().is_empty());
+    assert_eq!(status["pending_checkouts"][1]["name"], "checkout");
+    assert!(status["pending_checkouts"][1]["cwd"].as_str().unwrap().ends_with("/.trix/worktrees/checkout"));
+    let duplicate = w.command(&args).output().unwrap();
+    assert!(!duplicate.status.success());
+    assert!(String::from_utf8_lossy(&duplicate.stderr).contains("already"));
+    assert!(spawn.try_wait().unwrap().is_none());
+    fs::write(w.root.join("go"), "").unwrap();
+    let out = spawn.wait_with_output().unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).starts_with("checkout\t"));
+    assert!(repo.join(".trix/worktrees/checkout/.git").is_file());
+
+    // Stopping a session with a checkout in flight must not let its
+    // completion start a pane after shutdown.
+    fs::remove_file(w.root.join("started")).unwrap();
+    fs::remove_file(w.root.join("go")).unwrap();
+    let mut args = args;
+    args[6] = "cancel";
+    let mut pending = w.command(&args).stderr(Stdio::piped()).spawn().unwrap();
+    until(|| w.root.join("started").exists());
+    let mut stop = w.command(&["-s", "shop", "kill"]).spawn().unwrap();
+    until(|| pending.try_wait().unwrap().is_some());
+    assert!(!pending.wait().unwrap().success());
+    fs::write(w.root.join("go"), "").unwrap();
+    assert!(stop.wait().unwrap().success());
+    let saved = fs::read_to_string(w.root.join(".local/state/trix/workspace-shop.json")).unwrap();
+    assert!(!saved.contains("cancel"));
+    assert!(w.delete("shop", false, "shop").status.success());
+    assert!(!repo.join(".trix/worktrees/cancel").exists());
+}
+
+fn listen(w: &Workspace, name: &str) -> UnixListener {
+    let sock = UnixListener::bind(w.root.join(format!("trix/session-{name}.sock"))).unwrap();
+    sock.set_nonblocking(true).unwrap();
+    sock
+}
+
+fn accept(listener: &UnixListener) -> (UnixStream, String) {
+    use std::io::Read;
+    let mut stream = None;
+    until(|| {
+        stream = listener.accept().ok();
+        stream.is_some()
+    });
+    let (mut s, _) = stream.unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let mut header = [0; 5];
+    s.read_exact(&mut header).unwrap();
+    let mut body = vec![0; u32::from_le_bytes(header[1..].try_into().unwrap()) as usize];
+    s.read_exact(&mut body).unwrap();
+    (s, String::from_utf8(body).unwrap())
+}
+
+fn reply(mut stream: UnixStream, out: &str) {
+    use std::io::Write;
+    let reply = serde_json::json!({"code":0, "out":out, "err":""}).to_string();
+    stream.write_all(&[3]).unwrap();
+    stream.write_all(&(reply.len() as u32).to_le_bytes()).unwrap();
+    stream.write_all(reply.as_bytes()).unwrap();
+}
+
+#[test]
+fn cleanup_batches_the_first_check_but_rechecks_each_removal() {
+    let mut w = disposable("recheck");
+    let trees = w.repo("shop").join(".trix/worktrees");
+    w.start("shop");
+    let names = ["one", "two", "three"];
+    for name in names {
+        w.run(&["-s", "shop", "spawn", "shell", "--worktree", "--name", name]);
+    }
+    w.run(&["-s", "shop", "kill"]);
+    let peer = listen(&w, "neighbor");
+    let server = std::thread::spawn(move || {
+        for i in 0..4 {
+            let (stream, request) = accept(&peer);
+            assert!(request.contains("Occupied"), "{request}");
+            // A peer disconnects just as we check the first removal.
+            if i != 1 {
+                reply(stream, "[]");
+            }
+        }
+        peer
+    });
+    let out = w.delete("shop", false, "shop");
+    let peer = server.join().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(peer.accept().is_err(), "expected one batch plus three final checks");
+    assert_eq!(names.iter().filter(|name| trees.join(name).exists()).count(), 1);
+}
+
+#[test]
+fn listing_queries_peers_concurrently_in_session_order() {
+    use std::process::Stdio;
+    let w = disposable("peers");
+    w.run(&["project", "ls"]);
+    let (a, b) = (listen(&w, "first"), listen(&w, "last"));
+    let list = w.command(&["ls", "--all", "--json"]).stdout(Stdio::piped()).spawn().unwrap();
+    let (first, _) = accept(&a);
+    let (last, _) = accept(&b);
+    // Neither session gets a response until both have received requests.
+    for (stream, session) in [(last, "last"), (first, "first")] {
+        reply(stream, &serde_json::json!({"session":session, "agents":[]}).to_string());
+    }
+    let result = list.wait_with_output().unwrap();
+    let rows: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(rows[0]["session"], "first");
+    assert_eq!(rows[1]["session"], "last");
 }

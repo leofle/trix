@@ -949,32 +949,50 @@ pub fn start_server() -> anyhow::Result<UnixStream> {
     }
 }
 
-/// Ask a session's server something that has a plain-text answer. `None`
-/// when that session isn't running.
-pub fn query(session: &str, msg: &ClientMsg) -> Option<String> {
-    let mut s = connect_to(session)?;
-    send_msg(&mut s, msg).ok()?;
-    let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+const QUERY_WAIT: Duration = Duration::from_secs(3);
+type Answer = Result<Option<String>, ()>;
+
+/// A missing socket is different from a running session that couldn't
+/// answer. In particular a cleanup must never treat the latter as idle.
+pub fn ask(session: &str, msg: &ClientMsg) -> Answer {
+    let mut s = match UnixStream::connect(control_path_for(session)) {
+        Ok(s) => s,
+        Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => return Ok(None),
+        Err(_) => return Err(()),
+    };
+    s.set_write_timeout(Some(QUERY_WAIT)).map_err(|_| ())?;
+    send_msg(&mut s, msg).map_err(|_| ())?;
+    s.set_read_timeout(Some(QUERY_WAIT)).map_err(|_| ())?;
     match read_frame(&mut s) {
-        Ok((TEXT, p)) => Some(String::from_utf8_lossy(&p).into_owned()),
-        _ => Some(String::new()),
+        Ok((TEXT, p)) => Ok(Some(String::from_utf8_lossy(&p).into_owned())),
+        _ => Err(()),
     }
 }
 
-/// `query`, telling a session that's gone from one that won't say.
-/// `Ok(None)`: no server there, or it left without answering. `Err`: it's
-/// there and didn't answer in time.
-pub fn ask(session: &str, msg: &ClientMsg) -> Result<Option<String>, ()> {
-    let Some(mut s) = connect_to(session) else { return Ok(None) };
-    if send_msg(&mut s, msg).is_err() {
-        return Ok(None);
+/// Read-only requests, in input order. Limit simultaneous connections and
+/// give the entire batch one deadline, even when several servers are busy.
+/// Unstarted and unanswered requests stay errors, never "no server".
+pub fn ask_many(requests: Vec<(String, ClientMsg)>) -> Vec<Answer> {
+    let n = requests.len();
+    if n == 0 { return Vec::new(); }
+    let deadline = Instant::now() + QUERY_WAIT;
+    let jobs = Arc::new(Mutex::new(requests.into_iter().enumerate()));
+    let (tx, rx) = std::sync::mpsc::channel();
+    for _ in 0..n.min(12) {
+        let (jobs, tx) = (jobs.clone(), tx.clone());
+        let _ = std::thread::Builder::new().name("trix-query".into()).spawn(move || {
+            while Instant::now() < deadline {
+                let Some((i, (name, msg))) = jobs.lock().unwrap().next() else { break };
+                if tx.send((i, ask(&name, &msg))).is_err() { break; }
+            }
+        });
     }
-    let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
-    match read_frame(&mut s) {
-        Ok((TEXT, p)) => Ok(Some(String::from_utf8_lossy(&p).into_owned())),
-        Err(e) if matches!(e.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe) => Ok(None),
-        _ => Err(()),
+    drop(tx);
+    let mut answers = vec![Err(()); n];
+    while let Ok((i, answer)) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        answers[i] = answer;
     }
+    answers
 }
 
 /// The biggest terminal a client may claim. A client that says 65535 by 65535

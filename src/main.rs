@@ -334,6 +334,10 @@ fn busy_targets(listed: Vec<String>, every: bool, holders: &[(String, u32)], kno
     out
 }
 
+fn list_request(from: Option<u32>) -> ClientMsg {
+    ClientMsg::Control { protocol: control::CONTROL, from, req: control::Request::List { json: true } }
+}
+
 fn main() -> anyhow::Result<()> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     // The copy of trix that posts macOS notifications, and nothing else.
@@ -407,23 +411,21 @@ fn main() -> anyhow::Result<()> {
             let mut known = session::candidates();
             known.extend(state::saved_workspaces().into_iter().map(|(s, _)| s));
             known.extend(project::list().into_iter().map(|(s, _)| s));
-            for (n, named, held) in busy_targets(ls_sessions(explicit, all, session::name(), candidates()), every, &holder::live_holders(), &known) {
-                if named.as_deref().is_some_and(|s| !visible(s)) {
-                    continue;
-                }
+            let targets: Vec<_> = busy_targets(ls_sessions(explicit, all, session::name(), candidates()), every, &holder::live_holders(), &known)
+                .into_iter().filter(|(_, named, _)| named.as_deref().is_none_or(visible)).collect();
+            let requests = targets.iter().filter_map(|(_, named, _)| {
+                let name = named.as_ref()?;
+                let from = (in_pane.as_ref() == Some(name)).then(|| std::env::var("TRIX_AGENT_ID").ok()?.parse().ok()).flatten();
+                Some((name.clone(), list_request(from)))
+            }).collect();
+            let mut answers = session::ask_many(requests).into_iter();
+            for (n, named, held) in targets {
                 let Some(n) = named else {
                     eprintln!("trix: {}", unserved(None, &n, held));
                     failed = true;
                     continue;
                 };
-                // Its own session marks the asking pane `you`.
-                let from = if in_pane.as_deref() == Some(n.as_str()) {
-                    std::env::var("TRIX_AGENT_ID").ok().and_then(|id| id.parse().ok())
-                } else {
-                    None
-                };
-                let ask = ClientMsg::Control { protocol: control::CONTROL, from, req: control::Request::List { json: true } };
-                match busy_of(&n, session::ask(&n, &ask), held) {
+                match busy_of(&n, answers.next().unwrap_or(Err(())), held) {
                     Ok(lines) => busy.extend(lines),
                     Err(e) => {
                         eprintln!("trix: {e}");
@@ -442,13 +444,13 @@ fn main() -> anyhow::Result<()> {
                 control::run(control::Request::List { json: true });
             }
             // Every running session's listing, as one array.
-            let lists: Vec<serde_json::Value> = candidates()
-                .iter()
-                .filter_map(|n| {
-                    let from = if n == session::name() { control::caller() } else { None };
-                    let ask = ClientMsg::Control { protocol: control::CONTROL, from, req: control::Request::List { json: true } };
-                    session::ask(n, &ask).ok().flatten()
-                })
+            let requests = candidates().into_iter().map(|name| {
+                let from = (name == session::name()).then(control::caller).flatten();
+                (name, list_request(from))
+            }).collect();
+            let lists: Vec<serde_json::Value> = session::ask_many(requests)
+                .into_iter()
+                .filter_map(|answer| answer.ok().flatten())
                 .filter_map(|text| serde_json::from_str::<control::Reply>(&text).ok())
                 .filter_map(|r| serde_json::from_str(&r.out).ok())
                 .collect();
@@ -497,27 +499,16 @@ fn main() -> anyhow::Result<()> {
             let mut left = Vec::new();
             // The plain listing doesn't carry the server's trix; its JSON does. Asked
             // alongside, not after, so a session that hangs costs its timeout once.
-            let listings: Vec<_> = names
-                .iter()
-                .map(|n| {
-                    let n = n.clone();
-                    std::thread::spawn(move || {
-                        let ask = ClientMsg::Control { protocol: control::CONTROL, from: None, req: control::Request::List { json: true } };
-                        session::ask(&n, &ask)
-                            .ok()
-                            .flatten()
-                            .and_then(|text| serde_json::from_str::<control::Reply>(&text).ok())
-                            .and_then(|r| serde_json::from_str::<serde_json::Value>(&r.out).ok())
-                    })
-                })
-                .collect();
-            for n in &names {
-                match session::query(n, &ClientMsg::List) {
-                    Some(text) => {
-                        texts.push(text);
+            let requests = names.iter().flat_map(|n| [(n.clone(), ClientMsg::List), (n.clone(), list_request(None))]).collect();
+            let answers = session::ask_many(requests);
+            for (n, pair) in names.iter().zip(answers.as_chunks::<2>().0) {
+                match &pair[0] {
+                    Ok(Some(text)) => {
+                        texts.push(text.as_str());
                         running.push(n.clone());
                     }
-                    None => left.extend(session::left_running(n).map(|note| (n, note))),
+                    Ok(None) => left.extend(session::left_running(n).map(|note| (n, note))),
+                    Err(()) => eprintln!("trix: session '{n}' didn't answer"),
                 }
             }
             // Stopped sessions whose saved workspace still holds worktrees:
@@ -551,9 +542,11 @@ fn main() -> anyhow::Result<()> {
                 print!("\n{f}");
             }
             let my_exe = std::env::current_exe().and_then(std::fs::canonicalize).map(|p| p.display().to_string()).unwrap_or_default();
-            for (n, listing) in names.iter().zip(listings) {
+            for (n, pair) in names.iter().zip(answers.as_chunks::<2>().0) {
                 // A session that didn't answer this time says nothing either way.
-                let Some(list) = listing.join().ok().flatten() else { continue };
+                let Ok(Some(text)) = &pair[1] else { continue };
+                let Ok(reply) = serde_json::from_str::<control::Reply>(text) else { continue };
+                let Ok(list) = serde_json::from_str(&reply.out) else { continue };
                 if let Some(note) = version_note(n, &ServerTrix::of(&list), env!("CARGO_PKG_VERSION"), &my_exe) {
                     eprintln!("trix: {note}");
                 }
@@ -973,13 +966,13 @@ fn server() -> anyhow::Result<()> {
         let anim = if attached { app.next_frame_change() } else { None };
         let behind = attached && (app.dirty || anim.is_some()) && out.controller_behind();
         let frame_due = next_frame_due(now, last_draw, attached, app.dirty, behind, anim);
-        let deadline = frame_due.min(last_tick + TICK).min(app.search_due.unwrap_or(frame_due));
+        let deadline = if app.resize_pending { now } else { frame_due.min(last_tick + TICK).min(app.search_due.unwrap_or(frame_due)) };
         match rx.recv_timeout(deadline.saturating_duration_since(now)) {
             Ok(ev) => {
                 dispatch(ev, &mut app, &mut terminal, &out, &mut killed);
                 // Coalesce bursts, but never starve the renderer.
                 for _ in 0..2048 {
-                    if app.delete_self.is_some() { break; }
+                    if app.delete_self.is_some() || !killed.is_empty() || app.quit { break; }
                     match rx.try_recv() {
                         Ok(ev) => dispatch(ev, &mut app, &mut terminal, &out, &mut killed),
                         Err(_) => break,
@@ -1009,6 +1002,7 @@ fn server() -> anyhow::Result<()> {
             app.on_detach();
         }
         app.run_due_search();
+        app.resize_next();
         let now = Instant::now();
         if now >= last_tick + TICK {
             last_tick = now;
@@ -1041,6 +1035,7 @@ fn server() -> anyhow::Result<()> {
         }
     }
 
+    app.stop_checkouts();
     // Save before stopping: the agents' exits must not read as "closed".
     app.persist();
     app.release_unsaved_ports();

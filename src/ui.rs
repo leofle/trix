@@ -149,6 +149,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     let main = Rect { x: main.x + 1, width: main.width.saturating_sub(2), ..main };
     if app.view != View::Focus || app.agents.is_empty() {
         // Only the focus view has a strip: back there, it drops in again.
+        app.resize_pending = false;
         app.strip = None;
     }
     let cursor = if app.agents.is_empty() {
@@ -1275,11 +1276,7 @@ fn focus_view(f: &mut Frame, app: &mut App, area: Rect, t: &Theme) -> Option<(u1
     f.render_widget(block, area);
     app.hits.titles.push((Rect { height: 1, ..area }, app.agents[app.focus].id));
     app.hits.pins.push((pin_rect(area, app.config.ui.nerd_font), app.agents[app.focus].id));
-    app.pane_size = (inner.width.max(2), inner.height.max(1));
-    // Keep every agent sized to the main pane so switching is instant.
-    for a in app.agents.iter_mut() {
-        a.resize(inner.width, inner.height);
-    }
+    app.size_focus(inner.width, inner.height);
     let a = &app.agents[app.focus];
     app.hits.panes.push((inner, a.id));
     let cur = render_term(f.buffer_mut(), inner, a, t, app.paints_panes().then_some(t), app.term_focused);
@@ -1888,6 +1885,24 @@ fn modal(f: &mut Frame, app: &App, area: Rect, t: &Theme, hits: &mut Vec<(Rect, 
     let Some(m) = &app.modal else { return };
     match m {
         Modal::Menu(_) | Modal::Settings(_) | Modal::Review(_) => {}
+        Modal::Preparing(_) | Modal::CheckingDelete(_) => {
+            let (title, message, foot) = match m {
+                Modal::Preparing(name) => ("Preparing worktree", format!("Starting {name}…"), "esc cancel launch · any created worktree stays"),
+                _ => ("Delete project", "Checking whether the project is in use…".into(), "esc cancel deletion"),
+            };
+            let r = centered(area, 62, 5);
+            f.render_widget(Clear, r);
+            let block = modal_block(title, t);
+            let rows = Rows::new(block.inner(r), 1, true);
+            f.render_widget(block, r);
+            if let Some(row) = rows.at(0) {
+                f.render_widget(Paragraph::new(message), row);
+            }
+            if let Some(row) = rows.foot() {
+                f.render_widget(Paragraph::new(foot).style(Style::new().fg(t.dim)), row);
+                hits.push((row, DialogHit::Key(crossterm::event::KeyCode::Esc)));
+            }
+        }
         Modal::Projects { items, sel } => {
             let r = centered(area, 68, items.len().min(10) as u16 + 5);
             f.render_widget(Clear, r);
@@ -2530,8 +2545,10 @@ fn search_box(f: &mut Frame, app: &App, s: &Search, area: Rect, t: &Theme, hits:
     }
 
     // Query, and the count on the right.
+    let searching = s.pending.is_some() || app.search_due.is_some();
     let count = match (s.input.text.trim().is_empty(), s.hits.len()) {
         (true, _) => String::new(),
+        (false, 0) if searching => "searching…".into(),
         (false, 0) => "no matches".into(),
         (false, n) => {
             let more = if s.capped { "+" } else { "" };
@@ -2555,6 +2572,8 @@ fn search_box(f: &mut Frame, app: &App, s: &Search, area: Rect, t: &Theme, hits:
     if s.hits.is_empty() {
         let note = if s.input.text.trim().is_empty() {
             "lowercase ignores case · any capital matches exactly"
+        } else if searching {
+            ""
         } else {
             "nothing in any agent's scrollback matches"
         };

@@ -87,8 +87,8 @@ pub fn caller() -> Option<String> {
         && let Some(hash) = crate::control::pane_hash(std::process::id())
         && let Some(s) = session::candidates()
             .into_iter()
-            .chain(list().into_iter().map(|(s, _)| s))
             .find(|s| crate::hooks::short_hash(s) == hash)
+            .or_else(|| list().into_iter().map(|(s, _)| s).find(|s| crate::hooks::short_hash(s) == hash))
     {
         return Some(s);
     }

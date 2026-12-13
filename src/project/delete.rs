@@ -44,12 +44,14 @@ pub fn track_tree(path: &Path) {
     }
 }
 
-fn in_use(name: &str, path: &Path) -> bool {
-    super::list().iter().any(|(other, p)| other != name && p.starts_with(path)) || !worktree::users_except(path, name).is_empty()
+fn occupancy(name: &str) -> impl Fn(&Path) -> bool {
+    let roots = super::list();
+    let occupied = worktree::occupancy_except(name);
+    move |path| roots.iter().any(|(other, p)| other != name && p.starts_with(path)) || occupied(path)
 }
 
 impl Tree {
-    fn remove(&self, project: &Plan) -> Result<(), String> {
+    fn remove(&self, project: &Plan, occupied: &dyn Fn(&Path) -> bool) -> Result<(), String> {
         let path = &self.path;
         if !path.try_exists().map_err(|e| e.to_string())? {
             return Ok(());
@@ -58,12 +60,17 @@ impl Tree {
         if !unchanged() || project.folder.starts_with(path) || !app::is_git_worktree(path) {
             return Err("changed or used as the project folder".into());
         }
-        let users = || if in_use(&project.name, path) { vec!["another workspace".into()] } else { Vec::new() };
-        let found = offer::look(path, users).ok_or("unrecognized checkout")?;
+        let users = |in_use| if in_use { vec!["another workspace".into()] } else { Vec::new() };
+        let found = offer::look(path, || users(occupied(path))).ok_or("unrecognized checkout")?;
         if path.parent() != Some(found.main.join(".trix/worktrees").as_path()) || !unchanged() {
             return Err("worktree moved".into());
         }
-        offer::remove(&found, users).map(|_| ())
+        if let offer::Verdict::Stays(why) = found.verdict {
+            return Err(why);
+        }
+        // The batch can be stale. Check the tree and other sessions again
+        // just before removing this one, even if the first pass was clear.
+        offer::remove(&found, || users(occupancy(&project.name)(path) || !unchanged())).map(|_| ())
     }
 }
 
@@ -147,7 +154,7 @@ impl Plan {
             .map_err(|e| e.to_string())?
             .ok_or("project deletion already in progress")?;
         self.check()?;
-        if self.files && in_use(&self.name, &self.folder) {
+        if self.files && occupancy(&self.name)(&self.folder) {
             return Err("folder in use by another workspace, choose Keep files".into());
         }
         Ok(guard)
@@ -172,13 +179,14 @@ impl Plan {
         let mut kept = Vec::new();
         let records = trees(name);
         if records.try_exists().map_err(|e| e.to_string())? {
+            let occupied = occupancy(name);
             for entry in fs::read_dir(&records).map_err(|e| e.to_string())? {
                 let file = entry.map_err(|e| e.to_string())?.path();
                 if file.extension().is_none_or(|ext| ext != "json") {
                     continue;
                 }
                 let tree: Tree = serde_json::from_slice(&fs::read(file).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-                if let Err(why) = tree.remove(self) {
+                if let Err(why) = tree.remove(self, &occupied) {
                     kept.push(format!("{} ({why})", app::tilde(&tree.path)));
                 }
             }
@@ -188,7 +196,7 @@ impl Plan {
                 return Err(format!("project kept, check worktree {}", kept[0]));
             }
             self.check()?;
-            if in_use(name, &self.folder) {
+            if occupancy(name)(&self.folder) {
                 return Err("project kept, folder in use".into());
             }
             // Never let recursive deletion bypass git's refusal to remove a

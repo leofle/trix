@@ -149,7 +149,7 @@ impl Reply {
     pub fn ok(out: impl Into<String>) -> Reply {
         Reply { code: 0, out: out.into(), err: String::new() }
     }
-    fn fail(err: impl Into<String>) -> Reply {
+    pub(crate) fn fail(err: impl Into<String>) -> Reply {
         Reply { code: 1, out: String::new(), err: err.into() }
     }
 }
@@ -379,13 +379,23 @@ pub fn handle(app: &mut App, mut stream: UnixStream, from: Option<u32>, req: Req
     }
     let r = match req {
         Request::Occupied => {
-            let dirs = app.agents.iter().flat_map(|a| [a.cwd.clone(), a.live_cwd()]).chain(app.saved_unopened().map(|a| a.cwd.clone()));
+            let dirs = app.agents.iter().flat_map(|a| [a.cwd.clone(), a.live_cwd()]).chain(app.saved_unopened().map(|a| a.cwd.clone())).chain(app.pending_dirs().cloned());
             Reply::ok(serde_json::to_string(&crate::worktree::occupied(dirs)).unwrap_or_default())
         }
         Request::List { json: true } => Reply::ok(listing_json(app, from)),
         Request::List { json: false } => Reply::ok(app.listing()),
         Request::Read { target, lines } => read(app, &target, lines),
-        Request::Spawn { kind, name, cwd, command, prompt, worktree } => spawn(app, from, &kind, name, cwd, command, prompt, worktree),
+        Request::Spawn { kind, name, cwd, command, prompt, worktree } => match spawn_spec(app, &kind, name, cwd, command, prompt) {
+            Err(e) => e,
+            Ok(spec) => {
+                let by = caller_name(app, from);
+                if worktree {
+                    app.queue_checkout(spec, app::checkout::Origin::Cli(stream, by));
+                    return;
+                }
+                start_spawn(app, spec, by, None)
+            }
+        },
         Request::Close { target, force, clean } => match close(app, from, &target, force, clean) {
             Ok(Closed::Said(r)) => r,
             Ok(Closed::Later(name, left)) => return after_close(stream, name, left, clean),
@@ -931,31 +941,30 @@ fn kind_of(label: &str) -> Option<Kind> {
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn spawn(app: &mut App, from: Option<u32>, kind: &str, name: Option<String>, cwd: PathBuf, command: Option<String>, prompt: Option<String>, worktree: bool) -> Reply {
+fn spawn_spec(app: &App, kind: &str, name: Option<String>, cwd: PathBuf, command: Option<String>, prompt: Option<String>) -> Result<Spawn, Reply> {
     let Some(kind) = kind_of(kind) else {
-        return Reply::fail(format!("unknown agent kind '{kind}' (claude, codex, grok, opencode, cursor, copilot, muse, gemini, antigravity, amp, shell or custom)"));
+        return Err(Reply::fail(format!("unknown agent kind '{kind}' (claude, codex, grok, opencode, cursor, copilot, muse, gemini, antigravity, amp, shell or custom)")));
     };
     if !cwd.is_dir() {
-        return Reply::fail(format!("folder not found: {}", app::tilde(&cwd)));
+        return Err(Reply::fail(format!("folder not found: {}", app::tilde(&cwd))));
     }
     if kind == Kind::Custom && command.is_none() {
-        return Reply::fail("custom agents need a command: --args '<command>'");
+        return Err(Reply::fail("custom agents need a command: --args '<command>'"));
     }
     if prompt.is_some() && !kind.is_agent() {
-        return Reply::fail("a shell takes no prompt (start it, then `trix send --force`)");
+        return Err(Reply::fail("a shell takes no prompt (start it, then `trix send --force`)"));
     }
     if prompt.is_some() && kind == Kind::Custom {
-        return Reply::fail("a custom command takes no prompt: put it in --args, or start it and `trix send` it");
+        return Err(Reply::fail("a custom command takes no prompt: put it in --args, or start it and `trix send` it"));
     }
     let name = match name {
         Some(n) => {
             let n = n.trim().to_string();
             if app::only_digits(&n) {
-                return Reply::fail(format!("'{n}' can't be a name: a number means the agent at that position in `trix ls`"));
+                return Err(Reply::fail(format!("'{n}' can't be a name: a number means the agent at that position in `trix ls`")));
             }
-            if app.agents.iter().any(|a| a.name == n) {
-                return Reply::fail(format!("there is already an agent named '{n}'"));
+            if app.pending_name(&n) || app.agents.iter().any(|a| a.name == n) {
+                return Err(Reply::fail(format!("there is already an agent named '{n}'")));
             }
             n
         }
@@ -964,40 +973,15 @@ fn spawn(app: &mut App, from: Option<u32>, kind: &str, name: Option<String>, cwd
             app.unique_name(&app::slug(&base))
         }
     };
-    let mut cwd = cwd;
-    let mut note = None;
-    let mut runtime = crate::worktree::Runtime::default();
-    let mut warning = String::new();
-    if worktree {
-        let repo = match crate::worktree::RepoConfig::load(&cwd) {
-            Ok(r) => r,
-            Err(e) => return Reply::fail(e),
-        };
-        match app::make_worktree(&cwd, &app::slug(&name)) {
-            Ok((path, branch, reused)) => {
-                if let Some(other) = app.agents.iter().find(|a| a.cwd == path) {
-                    return Reply::fail(format!("{branch} is already {}'s worktree — pick another --name", other.name));
-                }
-                if let Some(why) = reused.then(|| app::taken_elsewhere(&path, &branch, "pick another --name")).flatten() {
-                    return Reply::fail(why);
-                }
-                // Trust is only ever given in the new-agent form: a script
-                // or an agent gets the worktree, and is told what didn't run.
-                let ready = crate::worktree::prepare(&path, repo.as_ref(), reused, false, &app.config.worktree);
-                cwd = path;
-                let made = format!("{} worktree on {branch}", if reused { "reusing" } else { "new" });
-                note = Some(ready.note.map_or(made.clone(), |n| format!("{made} · {n}")));
-                runtime = ready.runtime;
-                if let Some(w) = ready.warning {
-                    app.toast(format!("{name}: {w}"), ToastKind::Bad);
-                    warning = w;
-                }
-            }
-            Err(e) => return Reply::fail(e.to_string()),
-        }
+    Ok(Spawn { kind, name, cwd, command, prompt, branch_note: None, resume: None, fork: false, runtime: Default::default() })
+}
+
+pub(crate) fn start_spawn(app: &mut App, spec: Spawn, by: Option<String>, warning: Option<String>) -> Reply {
+    let (name, cwd, kind) = (spec.name.clone(), spec.cwd.clone(), spec.kind);
+    let warning = warning.unwrap_or_default();
+    if !warning.is_empty() {
+        app.toast(format!("{name}: {warning}"), ToastKind::Bad);
     }
-    let by = caller_name(app, from);
-    let spec = Spawn { kind, name: name.clone(), cwd: cwd.clone(), command, prompt, branch_note: note, resume: None, fork: false, runtime };
     match app.spawn_quiet(spec) {
         Ok(id) => {
             if let Some(a) = app.agents.iter_mut().find(|a| a.id == id) {
@@ -1249,6 +1233,9 @@ struct JsonList<'a> {
     /// The restore offer nobody has answered yet: what this session would
     /// bring back, and so what it still uses.
     pending_restore: Vec<JsonPending<'a>>,
+    /// Source and destination folders reserved by worktree launches.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pending_checkouts: Vec<JsonPending<'a>>,
 }
 
 #[derive(Serialize)]
@@ -1307,6 +1294,7 @@ fn listing_json(app: &App, from: Option<u32>) -> String {
         prices,
         agents,
         pending_restore,
+        pending_checkouts: app.pending_checkouts().map(|(name, path)| JsonPending { name, cwd: path.display().to_string() }).collect(),
     };
     let mut s = serde_json::to_string_pretty(&list).unwrap_or_default();
     s.push('\n');
@@ -1691,7 +1679,11 @@ mod tests {
         let (tx, _rx) = std::sync::mpsc::channel();
         let mut app = App::new(tx, "/nonexistent.sock".into(), Default::default(), "/bin/true".into(), crate::session::Out::default());
         app.pending_restore = None;
-        let r = spawn(&mut app, None, "custom", Some("w".into()), dir.clone(), Some("exec sleep 60".into()), None, true);
+        let (mut client, stream) = UnixStream::pair().unwrap();
+        let req = Request::Spawn { kind: "custom".into(), name: Some("w".into()), cwd: dir.clone(), command: Some("exec sleep 60".into()), prompt: None, worktree: true };
+        handle(&mut app, stream, None, req, false);
+        let (_, bytes) = session::read_frame(&mut client).unwrap();
+        let r: Reply = serde_json::from_slice(&bytes).unwrap();
         assert!(r.err.contains("isn't trusted"), "{}", r.err);
         assert!(app.agents[0].installing.is_none(), "no setup is held in front of it");
         assert!(!dir.join(".trix/worktrees/w/.env").exists());
