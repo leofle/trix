@@ -22,6 +22,7 @@ mod notifier;
 mod offer;
 mod platform;
 mod prices;
+mod project;
 mod review;
 mod search;
 mod session;
@@ -56,10 +57,15 @@ trix — a workspace where coding agents live
 usage:
   trix                      open the workspace (attaches if it is already running)
   trix claude codex shell   open, and start these agents in the current folder
+  trix project create NAME [DIR]
+                            register a project, creating DIR if needed (default ./NAME)
+  trix project open NAME [AGENT…]
+                            open its workspace and optionally start agents there
+  trix project ls           list project folders
   trix attach               attach to the running workspace, never start one
   trix view                 watch the running workspace read-only (q leaves)
   trix ls [--json] [--all]  list agents and their state without attaching;
-                            --all lists every session, even from inside a pane
+                            --all lists every session visible to the caller
   trix ls --busy [--all]    print the agents still at work (working, needs you,
                             starting), one per line; exits 0 if any, 1 if none,
                             2 if a session didn't answer. Check for 1 before a
@@ -152,7 +158,7 @@ session is its own workspace, with its own agents and saved layout. Without
 -s, `trix ls` shows every running session, how long each has been left
 alone, and the stopped ones that still have a saved workspace.
 
-keys inside trix (the defaults): alt+n new agent · alt+a who needs you · alt+g grid · alt+d detach · alt+? all keys
+keys inside trix (the defaults): alt+n new agent · alt+p projects · alt+a who needs you · alt+g grid · alt+d detach · alt+? all keys
 ";
 
 /// Pull `-s <name>` / `--session <name>` / `--session=<name>` out of `args`.
@@ -359,9 +365,26 @@ fn main() -> anyhow::Result<()> {
     };
     // Inside a pane, `trix ls` and friends mean the session the pane is in.
     let from_env = std::env::var("TRIX_SESSION").ok().filter(|n| session::check_name(n).is_ok());
+    let source = project::caller();
+    let pane = source.as_deref();
+    let flag = if args.first().is_some_and(|a| a == "project") {
+        anyhow::ensure!(pane.is_none() && flag.is_none(), "manage projects from a terminal outside trix, without -s");
+        let Some(name) = project::command(&mut args).map_err(anyhow::Error::msg)? else { return Ok(()) };
+        Some(name)
+    } else {
+        flag
+    };
     let flagged = flag.is_some();
-    let explicit = flagged || from_env.is_some();
-    session::set_name(flag.or(from_env).unwrap_or_else(|| session::DEFAULT.into()));
+    let explicit = flagged || pane.is_some() || from_env.is_some();
+    session::set_name(flag.or_else(|| source.clone()).or(from_env).unwrap_or_else(|| session::DEFAULT.into()));
+    if let Some(source) = pane {
+        anyhow::ensure!(!project::crosses(source, session::name()), "agents can only access their own project");
+        if args.first().is_some_and(|a| a == "kill") && args.iter().any(|a| a == "--all" || a == "-a") {
+            anyhow::ensure!(project::list().is_empty(), "stop all sessions from a terminal outside trix");
+        }
+    }
+    let visible = |s: &str| pane.is_none_or(|source| !project::crosses(source, s));
+    let candidates = || session::candidates().into_iter().filter(|s| visible(s)).collect::<Vec<_>>();
     let missing = || format!("trix: {}", session::missing());
 
     match args.first().map(String::as_str) {
@@ -381,7 +404,11 @@ fn main() -> anyhow::Result<()> {
             let every = !explicit || all;
             let mut known = session::candidates();
             known.extend(state::saved_workspaces().into_iter().map(|(s, _)| s));
-            for (n, named, held) in busy_targets(ls_sessions(explicit, all, session::name(), session::candidates()), every, &holder::live_holders(), &known) {
+            known.extend(project::list().into_iter().map(|(s, _)| s));
+            for (n, named, held) in busy_targets(ls_sessions(explicit, all, session::name(), candidates()), every, &holder::live_holders(), &known) {
+                if named.as_deref().is_some_and(|s| !visible(s)) {
+                    continue;
+                }
                 let Some(n) = named else {
                     eprintln!("trix: {}", unserved(None, &n, held));
                     failed = true;
@@ -413,10 +440,13 @@ fn main() -> anyhow::Result<()> {
                 control::run(control::Request::List { json: true });
             }
             // Every running session's listing, as one array.
-            let ask = ClientMsg::Control { protocol: control::CONTROL, from: None, req: control::Request::List { json: true } };
-            let lists: Vec<serde_json::Value> = session::candidates()
+            let lists: Vec<serde_json::Value> = candidates()
                 .iter()
-                .filter_map(|n| session::ask(n, &ask).ok().flatten())
+                .filter_map(|n| {
+                    let from = if n == session::name() { control::caller() } else { None };
+                    let ask = ClientMsg::Control { protocol: control::CONTROL, from, req: control::Request::List { json: true } };
+                    session::ask(n, &ask).ok().flatten()
+                })
                 .filter_map(|text| serde_json::from_str::<control::Reply>(&text).ok())
                 .filter_map(|r| serde_json::from_str(&r.out).ok())
                 .collect();
@@ -441,7 +471,11 @@ fn main() -> anyhow::Result<()> {
             }
         }
         Some(cmd) if control::COMMANDS.contains(&cmd) => {
-            let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"));
+            let cwd = if cmd == "spawn" && pane.is_none() && project::is_project(session::name()) {
+                project::root(session::name()).map_err(anyhow::Error::msg)?
+            } else {
+                std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"))
+            };
             match control::parse(&args, cwd) {
                 Ok(control::Request::Events { targets }) => events::run(targets, args.iter().any(|a| a == "--json")),
                 Ok(req) => control::run(req),
@@ -453,7 +487,7 @@ fn main() -> anyhow::Result<()> {
         }
         Some("ls" | "list") => {
             let all = args.iter().skip(1).any(|a| a == "--all" || a == "-a");
-            let names = ls_sessions(explicit, all, session::name(), session::candidates());
+            let names = ls_sessions(explicit, all, session::name(), candidates());
             let mut texts = Vec::new();
             let mut running = Vec::new();
             // Sessions with no server, but with agents one that died left
@@ -488,7 +522,7 @@ fn main() -> anyhow::Result<()> {
             // when every session is listed.
             let footer = if !explicit || all {
                 let age = |s: &str| std::fs::metadata(state::path_for(s)).and_then(|m| m.modified()).ok().and_then(|t| std::time::SystemTime::now().duration_since(t).ok());
-                idle::footer(&idle::stopped(&state::saved_workspaces(), &running, &age))
+                idle::footer(&idle::stopped(&state::saved_workspaces().into_iter().filter(|(s, _)| visible(s)).collect::<Vec<_>>(), &running, &age))
             } else {
                 None
             };
@@ -628,6 +662,9 @@ fn main() -> anyhow::Result<()> {
         }
         _ => {}
     }
+    if pane.is_some() && !project::list().is_empty() && !matches!(args.first().map(String::as_str), Some("view" | "watch")) {
+        anyhow::bail!("open project workspaces from a terminal outside trix");
+    }
     if std::env::var_os("TRIX").is_some() && std::env::var_os("TRIX_ALLOW_NESTED").is_none() {
         eprintln!("trix: already inside trix (set TRIX_ALLOW_NESTED=1 to nest)");
         std::process::exit(1);
@@ -695,6 +732,9 @@ fn restore_view() {
 /// The terminal side: connect (starting the server if allowed), take over the
 /// terminal, and relay until detached.
 fn client(mode: Mode, start: bool) -> anyhow::Result<()> {
+    if project::is_project(session::name()) {
+        project::root(session::name()).map_err(anyhow::Error::msg)?;
+    }
     let stream = match session::connect() {
         Some(s) => s,
         None if start => session::start_server()?,
@@ -817,6 +857,13 @@ fn attach_once(stream: std::os::unix::net::UnixStream, mode: Mode, reset: fn()) 
     reset();
     let log = session::log_path();
     match ended? {
+        Ended::Switch(name) => {
+            use std::os::unix::process::CommandExt;
+            session::check_name(&name).map_err(anyhow::Error::msg)?;
+            // Replace just the terminal client. Its old server, agents and
+            // viewers keep running. The new client gets a fresh input reader.
+            Err(std::process::Command::new(platform::trix_exe()?).args(["-s", &name]).exec().into())
+        }
         Ended::Bye(msg) => {
             if !msg.is_empty() {
                 println!("{msg}");
@@ -947,6 +994,10 @@ fn server() -> anyhow::Result<()> {
             out.bye("");
             out.bye_all("[trix quit]");
             break;
+        }
+        if let Some(name) = app.switch_project.take() {
+            out.switch(&name);
+            app.on_detach();
         }
         if app.detach {
             app.detach = false;

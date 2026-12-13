@@ -78,7 +78,7 @@ impl From<&SavedAgent> for LayoutAgent {
 // ───────────────────────────── files ─────────────────────────────
 
 pub fn dir() -> PathBuf {
-    crate::state::xdg_dir("XDG_CONFIG_HOME", ".config").join("trix/layouts")
+    crate::project::scoped(crate::state::xdg_dir("XDG_CONFIG_HOME", ".config").join("trix/layouts"))
 }
 
 fn file_in(dir: &Path, name: &str) -> PathBuf {

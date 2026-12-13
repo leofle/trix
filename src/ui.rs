@@ -380,7 +380,7 @@ fn bottom_bar(f: &mut Frame, app: &App, area: Rect, t: &Theme) -> (Vec<(Rect, Ac
     } else {
         let n = app.selected.len();
         let shown: Vec<(Action, String)> = if app.agents.is_empty() {
-            vec![(Action::New, "new agent".into()), (Action::Help, "keys".into()), (Action::Settings, "settings".into()), (Action::Quit, "quit".into())]
+            vec![(Action::New, "new agent".into()), (Action::Projects, "projects".into()), (Action::Help, "keys".into()), (Action::Settings, "settings".into()), (Action::Quit, "quit".into())]
         } else if n > 0 {
             // What the keys do to the selection now.
             vec![
@@ -397,6 +397,7 @@ fn bottom_bar(f: &mut Frame, app: &App, area: Rect, t: &Theme) -> (Vec<(Rect, Ac
                 (Action::Attention, "attention"),
                 (Action::Jump, "jump"),
                 (Action::Grid, "grid"),
+                (Action::Projects, "projects"),
                 (Action::Broadcast, "broadcast"),
                 (Action::Help, "keys"),
                 (Action::Settings, "settings"),
@@ -648,36 +649,14 @@ fn card_text(f: &mut Frame, app: &App, i: usize, r: Rect, compact: bool, size: S
     }
     if mini {
         let dot = a.unseen && a.state != State::Blocked;
-        if app.config.ui.nerd_font {
-            // " 1   name    ▲ ": icon left of name, state glyph right-aligned.
-            let name_max = (r.width as usize).saturating_sub(9 + if dot { 2 } else { 0 } + if a.pinned { 2 } else { 0 });
-            let mut line = vec![
-                Span::raw(" "),
-                Span::styled(idx, idx_style),
-                Span::raw(" "),
-                Span::styled(kind_icon(a.kind), Style::new().fg(kind_icon_fg(t, a.kind, bg))),
-                Span::raw("  "),
-                Span::styled(trunc(&a.name, name_max), name_style),
-            ];
-            if a.pinned {
-                line.extend([Span::raw(" "), pin_span(app, true)]);
-            }
-            if dot {
-                line.push(Span::styled(" •", Style::new().fg(sc).add_modifier(Modifier::BOLD)));
-            }
-            let row = Rect { height: 1, ..r };
-            f.render_widget(Paragraph::new(TLine::from(line)), row);
-            f.render_widget(Paragraph::new(TLine::from(vec![Span::styled(g, gs), Span::raw(" ")])).alignment(Alignment::Right), row);
-            return;
-        }
-        // " 1 ⠹ name •": everything that tells agents apart and says who needs you.
-        let name_max = (r.width as usize).saturating_sub(5 + if dot { 2 } else { 0 } + if a.pinned { 2 } else { 0 });
+        let (mark, gap) = if app.config.ui.nerd_font { (kind_icon(a.kind), "  ") } else { (kind_mark(a.kind), " ") };
+        let name_max = (r.width as usize).saturating_sub(6 + mark.width() + gap.len() + if dot { 2 } else { 0 } + if a.pinned { 2 } else { 0 });
         let mut line = vec![
             Span::raw(" "),
             Span::styled(idx, idx_style),
             Span::raw(" "),
-            Span::styled(g, gs),
-            Span::raw(" "),
+            Span::styled(mark, Style::new().fg(kind_icon_fg(t, a.kind, bg))),
+            Span::raw(gap),
             Span::styled(trunc(&a.name, name_max), name_style),
         ];
         if a.pinned {
@@ -686,7 +665,9 @@ fn card_text(f: &mut Frame, app: &App, i: usize, r: Rect, compact: bool, size: S
         if dot {
             line.push(Span::styled(" •", Style::new().fg(sc).add_modifier(Modifier::BOLD)));
         }
-        f.render_widget(Paragraph::new(TLine::from(line)), Rect { height: 1, ..r });
+        let row = Rect { height: 1, ..r };
+        f.render_widget(Paragraph::new(TLine::from(line)), row);
+        f.render_widget(Paragraph::new(TLine::from(vec![Span::styled(g, gs), Span::raw(" ")])).alignment(Alignment::Right), row);
         return;
     }
     let time = fmt_dur(elapsed(a));
@@ -704,7 +685,7 @@ fn card_text(f: &mut Frame, app: &App, i: usize, r: Rect, compact: bool, size: S
                 lead,
                 Span::styled(idx, idx_style),
                 Span::raw(" "),
-                kind_pill(t, a.kind, bg),
+                kind_pill(app, t, a.kind, bg),
                 Span::raw(" "),
                 Span::styled(trunc(&a.name, name_max), name_style),
             ];
@@ -726,7 +707,7 @@ fn card_text(f: &mut Frame, app: &App, i: usize, r: Rect, compact: bool, size: S
         let name_max = w.saturating_sub(6 + time.len() + 2 + if a.pinned { 2 } else { 0 } + if dot { 2 } else { 0 });
         let mut line1 = vec![
             lead,
-            kind_pill(t, a.kind, bg),
+            kind_pill(app, t, a.kind, bg),
             Span::raw(" "),
             Span::styled(trunc(&a.name, name_max), name_style),
         ];
@@ -797,12 +778,15 @@ fn card_text(f: &mut Frame, app: &App, i: usize, r: Rect, compact: bool, size: S
         }
         return;
     }
-    let name_max = w.saturating_sub(7 + time.len() + 2 + if a.pinned { 2 } else { 0 });
+    let dot = a.unseen && a.state != State::Blocked;
+    let name_max = w.saturating_sub(10 + time.len() + 2 + if a.pinned { 2 } else { 0 } + if dot { 2 } else { 0 });
     let mut line1 = vec![
         // Selected: a check by its number.
         if picked { Span::styled(" ✓", Style::new().fg(t.accent).add_modifier(Modifier::BOLD)) } else { Span::raw("  ") },
         Span::styled(idx, idx_style),
-        Span::raw("  "),
+        Span::raw(" "),
+        kind_pill(app, t, a.kind, bg),
+        Span::raw(" "),
         Span::styled(g, gs),
         Span::raw(" "),
         Span::styled(trunc(&a.name, name_max), name_style),
@@ -810,7 +794,7 @@ fn card_text(f: &mut Frame, app: &App, i: usize, r: Rect, compact: bool, size: S
     if a.pinned {
         line1.extend([Span::raw(" "), pin_span(app, true)]);
     }
-    if a.unseen && a.state != State::Blocked {
+    if dot {
         line1.push(Span::styled(" •", Style::new().fg(sc).add_modifier(Modifier::BOLD)));
     }
     if let Some(by) = &a.managed_by {
@@ -965,11 +949,32 @@ fn kind_pill_colors(t: &Theme, k: Kind, base: Color) -> (Color, Color) {
     (kind_icon_fg(t, k, bg), bg)
 }
 
-/// Optically centered 3-cell brand pill (`" " + icon + " "`) for the ~1.3-cell
-/// Nerd Font glyph.
-fn kind_pill(t: &Theme, k: Kind, base: Color) -> Span<'static> {
+/// Three ASCII cells, the same space as a padded Nerd Font icon.
+fn kind_mark(k: Kind) -> &'static str {
+    match k {
+        Kind::Claude => "CLA",
+        Kind::Codex => "CDX",
+        Kind::Grok => "GRK",
+        Kind::OpenCode => "OPC",
+        Kind::Cursor => "CUR",
+        Kind::Copilot => "COP",
+        Kind::Muse => "MUS",
+        Kind::Gemini => "GEM",
+        Kind::Antigravity => "AGY",
+        Kind::Amp => "AMP",
+        Kind::Shell => ">_ ",
+        Kind::Custom => "{ }",
+    }
+}
+
+fn kind_pill(app: &App, t: &Theme, k: Kind, base: Color) -> Span<'static> {
     let (fg, bg) = kind_pill_colors(t, k, base);
-    Span::styled(format!(" {} ", kind_icon(k)), Style::new().fg(fg).bg(bg))
+    let style = Style::new().fg(fg).bg(bg);
+    if app.config.ui.nerd_font {
+        Span::styled(format!(" {} ", kind_icon(k)), style)
+    } else {
+        Span::styled(kind_mark(k), style.add_modifier(Modifier::BOLD))
+    }
 }
 
 /// Quiet kind-tinted left bar for calm sidebar cards when `nerd_font` is on.
@@ -1091,6 +1096,7 @@ struct TitleFit {
     cwd: bool,
     pinned_word: bool,
     kind: bool,
+    badge: bool,
     diff: bool,
     branch: bool,
     /// The widest the name may be, or None for all of it.
@@ -1099,8 +1105,8 @@ struct TitleFit {
 
 impl TitleFit {
     /// Every level from all of it to the least, before cutting the name.
-    const LEVELS: [TitleFit; 7] = {
-        let all = TitleFit { activity: true, cwd: true, pinned_word: true, kind: true, diff: true, branch: true, name: None };
+    const LEVELS: [TitleFit; 8] = {
+        let all = TitleFit { activity: true, cwd: true, pinned_word: true, kind: true, badge: true, diff: true, branch: true, name: None };
         [
             all,
             TitleFit { activity: false, ..all },
@@ -1108,7 +1114,8 @@ impl TitleFit {
             TitleFit { activity: false, cwd: false, pinned_word: false, ..all },
             TitleFit { activity: false, cwd: false, pinned_word: false, kind: false, ..all },
             TitleFit { activity: false, cwd: false, pinned_word: false, kind: false, diff: false, ..all },
-            TitleFit { activity: false, cwd: false, pinned_word: false, kind: false, diff: false, branch: false, name: None },
+            TitleFit { activity: false, cwd: false, pinned_word: false, kind: false, diff: false, branch: false, ..all },
+            TitleFit { activity: false, cwd: false, pinned_word: false, kind: false, diff: false, branch: false, badge: false, name: None },
         ]
     };
 }
@@ -1125,7 +1132,7 @@ fn pane_title(app: &App, a: &Agent, border: Color, width: u16, compact: bool, t:
         if app.config.ui.nerd_font {
             let mut left = vec![
                 Span::styled("─ ", Style::new().fg(border)),
-                kind_pill(t, a.kind, t.bg),
+                kind_pill(app, t, a.kind, t.bg),
                 Span::raw(" "),
                 Span::styled(name, Style::new().fg(t.fg_bright).add_modifier(Modifier::BOLD)),
                 Span::raw("  "),
@@ -1171,11 +1178,16 @@ fn pane_title(app: &App, a: &Agent, border: Color, width: u16, compact: bool, t:
             Span::styled("─ ", Style::new().fg(border)),
             pin_span(app, a.pinned),
             Span::styled(if a.pinned && fit.pinned_word { " pinned " } else { " " }, Style::new().fg(PIN_RED)),
+        ];
+        if fit.badge {
+            left.extend([kind_pill(app, t, a.kind, t.bg), Span::raw(" ")]);
+        }
+        left.extend([
             Span::styled(g, gs),
             Span::raw(" "),
             Span::styled(name, Style::new().fg(t.fg_bright).add_modifier(Modifier::BOLD)),
             Span::raw(" "),
-        ];
+        ]);
         if fit.kind {
             left.push(Span::styled(a.kind.label(), Style::new().fg(kind_color(t, a.kind))));
             left.push(Span::raw(" "));
@@ -1679,7 +1691,7 @@ fn empty_state(f: &mut Frame, app: &mut App, area: Rect, t: &Theme) {
     center(f, y0 + 4, TLine::from(Span::styled(concat!("v", env!("CARGO_PKG_VERSION")), Style::new().fg(t.muted))));
     let rows = [
         ("enter".to_string(), "spawn your first agent"),
-        (app.key(Action::New), "new agent anytime"),
+        (app.key(Action::Projects), "open or create a project"),
         (app.key(Action::Attention), "jump to who needs you"),
         (app.key(Action::Help), "every shortcut"),
         (app.key(Action::Settings), "theme, sounds, notifications"),
@@ -1876,6 +1888,66 @@ fn modal(f: &mut Frame, app: &App, area: Rect, t: &Theme, hits: &mut Vec<(Rect, 
     let Some(m) = &app.modal else { return };
     match m {
         Modal::Menu(_) | Modal::Settings(_) | Modal::Review(_) => {}
+        Modal::Projects { items, sel } => {
+            let r = centered(area, 68, items.len().min(10) as u16 + 5);
+            f.render_widget(Clear, r);
+            let block = modal_block("Projects", t);
+            let rows = Rows::new(block.inner(r), 1, true);
+            f.render_widget(block, r);
+            let fit = rows.body() as usize;
+            app.dialog_hidden.set(fit == 0 || rows.area.width < 8);
+            let start = (sel + 1).saturating_sub(fit);
+            for i in start..(start + fit).min(items.len() + 1) {
+                let Some(row) = rows.at((i - start) as u16) else { continue };
+                let (label, path) = match items.get(i) {
+                    Some((name, path)) => {
+                        let mark = if name == crate::session::name() { "*" } else { " " };
+                        (format!(" {mark} {name}  "), tilde(path))
+                    }
+                    None => (" + New project".into(), String::new()),
+                };
+                let style = if i == *sel { Style::new().fg(t.bg).bg(t.accent) } else { Style::new().fg(t.fg) };
+                let room = (row.width as usize).saturating_sub(label.width() + 1);
+                let line = TLine::from(vec![
+                    Span::styled(label, style.add_modifier(Modifier::BOLD)),
+                    Span::styled(trunc_start(&path, room), if i == *sel { style } else { style.fg(t.dim) }),
+                ]);
+                f.render_widget(Paragraph::new(line).style(style), row);
+                hits.push((row, DialogHit::Result(i)));
+            }
+            if let Some(row) = rows.foot() {
+                f.render_widget(Paragraph::new(" ↑↓ select    enter open    n new project    esc close").style(Style::new().fg(t.dim)), row);
+            }
+        }
+        Modal::NewProject { base, fields, field } => {
+            let r = centered(area, 68, 9);
+            f.render_widget(Clear, r);
+            let block = modal_block("New project", t);
+            let rows = Rows::new(block.inner(r), 2, true);
+            f.render_widget(block, r);
+            let lines = rows.fit(&[0, 2, 0, 2, 1]);
+            app.dialog_hidden.set(rows.body() < 2 || rows.area.width < 12);
+            let default = tilde(&base.join(if fields[0].text.is_empty() { "<name>" } else { fields[0].text.trim() }));
+            let default = trunc_start(&default, rows.area.width.saturating_sub(8) as usize);
+            for (i, (label, hint)) in [("Name", "project name"), ("Folder", default.as_str())].into_iter().enumerate() {
+                let Some(row) = lines[1 + 2 * i] else { continue };
+                let active = i == *field;
+                let (input, cursor) = input_spans(&fields[i], active, hint, t, row.width.saturating_sub(8) as usize);
+                let mut spans = vec![Span::styled(format!("{label:<8}"), Style::new().fg(if active { t.accent } else { t.dim }))];
+                spans.extend(input);
+                f.render_widget(Paragraph::new(TLine::from(spans)), row);
+                hits.push((row, DialogHit::Field(i)));
+                if let Some(x) = cursor {
+                    f.set_cursor_position((row.x + 8 + x, row.y));
+                }
+            }
+            if let Some(row) = lines[4] {
+                f.render_widget(Paragraph::new("        Missing folders will be created.").style(Style::new().fg(t.dim)), row);
+            }
+            if let Some(row) = rows.foot() {
+                f.render_widget(Paragraph::new("tab next field    enter create and open    esc cancel").style(Style::new().fg(t.dim)), row);
+            }
+        }
         Modal::Search(s) => search_box(f, app, s, area, t, hits),
         Modal::New(form) => {
             // The kind row keeps the main kinds and "more ▸", so new kinds
@@ -2802,7 +2874,7 @@ fn setting_value(app: &App, s: &Settings, row: Row, t: &Theme) -> Vec<Span<'stat
         Row::SidebarCompact => text((if app.sidebar_compact { "compact" } else { "full" }).into(), t.fg),
         Row::NerdFont => {
             let mut v = toggle(app.config.ui.nerd_font);
-            v.insert(0, pin_span(app, true));
+            v.insert(0, kind_pill(app, t, Kind::Codex, t.surface));
             v.insert(1, Span::raw("  "));
             v
         }
@@ -3105,6 +3177,7 @@ fn help(f: &mut Frame, app: &App, area: Rect, t: &Theme) {
     ];
     let right: Vec<(String, &str)> = vec![
         (String::new(), "VIEW"),
+        (k(Action::Projects), "open or create project"),
         (k(Action::Grid), "grid ⇄ focus"),
         (k(Action::Sidebar), "toggle sidebar"),
         (k(Action::MiniSidebar), "mini sidebar"),
@@ -4180,7 +4253,7 @@ mod tests {
         assert!(row(1).starts_with(" ▌2"), "needs you: red bar: {}", row(1));
         assert!(row(3).starts_with("  4"), "nothing to say: no bar: {}", row(3));
         assert!(row(0).contains("1 ") && row(0).contains("web"));
-        assert!(row(1).contains("api-gate") && row(1).contains('…'), "long names are cut: {}", row(1));
+        assert!(row(1).contains("CLA api-g… "), "long names are cut: {}", row(1));
         assert!(row(2).contains("docs •"), "unseen work keeps its dot: {}", row(2));
         assert!(!mini.contains("Edit src/app.rs") || mini.lines().all(|l| !l.starts_with("       Edit")), "no activity rows");
         assert!(mini.contains("+ new") && !mini.contains("new agent"));
@@ -5158,9 +5231,44 @@ mod tests {
     }
 
     #[test]
+    fn projects_open_from_the_keyboard_and_the_mouse() {
+        let mut app = clickable_app();
+        app.handle(AppEvent::Key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::ALT)));
+        click_on(&mut app, "+ New project");
+        app.handle(AppEvent::Paste("demo".into()));
+        press(&mut app, KeyCode::Tab);
+        app.handle(AppEvent::Paste("~/code/demo".into()));
+        let shown = buf_text(&frame(&mut app));
+        assert!(shown.contains("Name    demo") && shown.contains("Folder  ~/code/demo"), "{shown}");
+        press(&mut app, KeyCode::Esc);
+        assert!(app.modal.is_none() && app.switch_project.is_none());
+        assert_eq!(app.agents.len(), 2);
+        for a in &app.agents { a.shutdown(); }
+    }
+
+    #[test]
+    fn default_badges_in_cards_and_panes_need_no_private_use_characters() {
+        let mut app = clickable_app();
+        for (mini, compact, grid) in [(false, false, false), (false, true, true), (true, false, false)] {
+            app.sidebar_mini = mini;
+            app.sidebar_compact = compact;
+            app.view = if grid { View::Grid } else { View::Focus };
+            let buf = frame(&mut app);
+            for (r, _) in app.hits.cards.iter().chain(&app.hits.titles) {
+                let line = (r.x..r.right()).map(|x| buf[(x, r.y)].symbol()).collect::<String>();
+                assert!(line.contains("CLA"), "{line}");
+                assert!(!line.chars().any(|c| matches!(c as u32, 0xe000..=0xf8ff | 0xf0000..=0x10fffd)), "{line}");
+            }
+        }
+        for a in &app.agents { a.shutdown(); }
+    }
+
+    #[test]
     fn kind_icons_are_distinct_single_cell_and_readable_in_every_theme() {
         let mut seen = std::collections::HashSet::new();
         for k in Kind::ALL {
+            assert!(kind_mark(k).is_ascii() && kind_mark(k).len() == 3);
+            assert!(seen.insert(kind_mark(k)), "duplicate mark for {k:?}");
             let icon = kind_icon(k);
             assert_eq!(icon.width(), 1, "{k:?} icon width");
             assert!(seen.insert(icon), "duplicate icon for {k:?}");
@@ -5227,10 +5335,11 @@ mod tests {
             (r.x..r.right()).map(|x| buf[(x, r.y + dy)].symbol()).collect()
         };
 
-        // nerd_font = false: exact legacy layout (kind word on row 3, no calm bar on idle).
+        // nerd_font = false: text badges (kind word on row 3, no calm bar on idle).
         let (app_off, buf_off) = make(false, false, false);
         let auth_off = app_off.hits.cards[1].0;
         let infra_off = app_off.hits.cards[4].0;
+        assert!(row_text(&buf_off, auth_off, 0).contains("CLA"));
         assert!(row_text(&buf_off, auth_off, 2).contains("claude"), "kind word kept when nerd_font = false");
         assert_eq!(buf_off[(infra_off.x, infra_off.y)].symbol(), " ", "no calm bar when nerd_font = false");
         for a in &app_off.agents { a.shutdown(); }

@@ -309,6 +309,8 @@ pub struct Search {
 
 pub enum Modal {
     New(NewForm),
+    Projects { items: Vec<(String, PathBuf)>, sel: usize },
+    NewProject { base: PathBuf, fields: [TextInput; 2], field: usize },
     Search(Search),
     Broadcast(TextInput, BroadcastTarget),
     Rename(u32, TextInput),
@@ -632,6 +634,7 @@ pub struct App {
     pub quit: bool,
     /// alt+d: let the client go, keep everything running.
     pub detach: bool,
+    pub switch_project: Option<String>,
     pub dirty: bool,
     pub started: Instant,
     /// When someone was last here and something last happened, in
@@ -772,6 +775,7 @@ impl App {
             hits: HitMap::default(),
             quit: false,
             detach: false,
+            switch_project: None,
             dirty: true,
             search_due: None,
             last_search: None,
@@ -3099,6 +3103,12 @@ impl App {
     fn run(&mut self, action: Action, n: usize) {
         match action {
             Action::New => self.open_new(),
+            Action::Projects => {
+                let mut items = crate::project::list();
+                items.insert(0, (crate::session::DEFAULT.into(), PathBuf::new()));
+                let sel = items.iter().position(|(name, _)| name == crate::session::name()).unwrap_or(0);
+                self.modal = Some(Modal::Projects { items, sel });
+            }
             Action::Jump => self.focus_number(n + 1),
             Action::Next | Action::Prev => self.step_focus(action == Action::Next),
             Action::Attention => self.next_attention(),
@@ -3311,6 +3321,7 @@ impl App {
                         _ => {}
                     }
                 }
+                Modal::NewProject { fields, field, .. } => fields[*field].insert(s.lines().next().unwrap_or("")),
                 Modal::Broadcast(t, _) | Modal::Rename(_, t) => t.insert(&s.replace('\n', " ")),
                 Modal::Search(q) => {
                     q.input.insert(s.lines().next().unwrap_or(""));
@@ -3644,6 +3655,11 @@ impl App {
                 self.modal_key(press(KeyCode::Enter));
             }
             (DialogHit::Target(to), Some(Modal::Broadcast(_, target))) => *target = to,
+            (DialogHit::Field(i), Some(Modal::NewProject { field, .. })) => *field = i,
+            (DialogHit::Result(i), Some(Modal::Projects { sel, .. })) => {
+                *sel = i;
+                self.modal_key(press(KeyCode::Enter));
+            }
             (DialogHit::Result(i), Some(Modal::Search(s))) => {
                 s.sel = i;
                 self.modal_key(press(KeyCode::Enter));
@@ -3720,6 +3736,43 @@ impl App {
             return;
         }
         match modal {
+            Modal::Projects { .. } | Modal::NewProject { .. } if self.dialog_hidden.get() => {}
+            Modal::Projects { items, sel } => match k.code {
+                KeyCode::Down | KeyCode::Tab => *sel = (*sel + 1) % (items.len() + 1),
+                KeyCode::Up | KeyCode::BackTab => *sel = (*sel + items.len()) % (items.len() + 1),
+                KeyCode::Enter if *sel < items.len() => {
+                    let name = &items[*sel].0;
+                    if name != crate::session::DEFAULT && let Err(e) = crate::project::root(name) {
+                        self.toast(e, ToastKind::Bad);
+                        return;
+                    }
+                    self.switch_project = (name != crate::session::name()).then(|| name.clone());
+                    self.modal = None;
+                }
+                KeyCode::Enter | KeyCode::Char('n' | '+') => {
+                    // A second project defaults to a sibling, outside the first project.
+                    let base = crate::project::root(crate::session::name()).ok()
+                        .and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_else(|| self.start_dir.clone());
+                    self.modal = Some(Modal::NewProject { base, fields: Default::default(), field: 0 });
+                }
+                _ => {}
+            },
+            Modal::NewProject { base, fields, field } => match k.code {
+                KeyCode::Tab | KeyCode::BackTab | KeyCode::Down | KeyCode::Up => *field = 1 - *field,
+                KeyCode::Enter => {
+                    let name = fields[0].text.trim();
+                    let folder = fields[1].text.trim();
+                    let path = base.join(expand(if folder.is_empty() { name } else { folder }));
+                    match crate::project::create(name, &path) {
+                        Ok(_) => {
+                            self.switch_project = Some(name.to_owned());
+                            self.modal = None;
+                        }
+                        Err(e) => self.toast(e, ToastKind::Bad),
+                    }
+                }
+                _ => { fields[*field].key(&k); }
+            },
             // Keys it doesn't show do nothing: no trusting what you can't read.
             Modal::TrustSetup(_) if self.dialog_hidden.get() => {}
             Modal::TrustSetup(ask) => {

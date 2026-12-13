@@ -53,6 +53,8 @@ const WAIT_SECS: u64 = 300;
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub enum Request {
     List { json: bool },
+    /// Worktree safety checks across projects, without listing agents.
+    Occupied,
     Send { target: String, text: String, force: bool },
     Read { target: String, lines: usize },
     Wait { targets: Vec<String>, all: bool, timeout_secs: u64 },
@@ -376,6 +378,10 @@ pub fn handle(app: &mut App, mut stream: UnixStream, from: Option<u32>, req: Req
         return reply(&mut stream, &r);
     }
     let r = match req {
+        Request::Occupied => {
+            let dirs = app.agents.iter().flat_map(|a| [a.cwd.clone(), a.live_cwd()]).chain(app.saved_unopened().map(|a| a.cwd.clone()));
+            Reply::ok(serde_json::to_string(&crate::worktree::occupied(dirs)).unwrap_or_default())
+        }
         Request::List { json: true } => Reply::ok(listing_json(app, from)),
         Request::List { json: false } => Reply::ok(app.listing()),
         Request::Read { target, lines } => read(app, &target, lines),
@@ -526,6 +532,10 @@ fn ancestry(pid: u32) -> Vec<u32> {
     let mine = crate::platform::session_of(std::process::id());
     let leader = crate::platform::session_of(pid).filter(|&sid| sid > 1 && Some(sid) != mine);
     chain(pid).into_iter().chain(leader.map(chain).into_iter().flatten()).collect()
+}
+
+pub(crate) fn pane_hash(pid: u32) -> Option<String> {
+    held_pane(&ancestry(pid), &crate::holder::live_holders())
 }
 
 /// Is this a trix holder or server, by its arguments: `trix holder`,

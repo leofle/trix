@@ -1172,7 +1172,7 @@ pub fn check_report(c: &Case, role: Role, text: &str) -> Result<String, String> 
 // ───────────────────────────── on disk ─────────────────────────────
 
 pub fn root() -> PathBuf {
-    crate::worktree::state_dir().join("cases")
+    crate::project::scoped(crate::worktree::state_dir().join("cases"))
 }
 
 fn check_id(id: &str) -> Result<(), String> {
