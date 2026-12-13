@@ -43,6 +43,7 @@ use crate::hooks::runtime_dir;
 pub const OUT: u8 = 1;
 pub const BYE: u8 = 2;
 pub const TEXT: u8 = 3;
+const SWITCH: u8 = 4;
 pub const MSG: u8 = 10;
 
 const MAX_FRAME: usize = 64 << 20;
@@ -498,6 +499,16 @@ impl Out {
         self.link().bye(message);
     }
 
+    /// Only the controller follows the switch. Viewers stay here.
+    pub fn switch(&self, name: &str) {
+        if let Some((_, p)) = self.link().client.take() {
+            p.send(SWITCH, name.as_bytes());
+            p.close();
+            // Deleting the active project exits the server immediately.
+            p.wait_done(Instant::now() + Duration::from_secs(1));
+        }
+    }
+
     /// The workspace is going away: everyone is done.
     pub fn bye_all(&self, message: &str) {
         let mut l = self.link();
@@ -692,7 +703,7 @@ pub fn lock() -> io::Result<Option<File>> {
 
 /// Take the lock at `path`, for as long as the file returned is kept.
 /// `None` while another has it.
-fn lock_at(path: &Path) -> io::Result<Option<File>> {
+pub(crate) fn lock_at(path: &Path) -> io::Result<Option<File>> {
     let f = OpenOptions::new().create(true).truncate(false).write(true).open(path)?;
     let r = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     Ok((r == 0).then_some(f))
@@ -756,6 +767,17 @@ fn serve_client(id: u64, mut s: UnixStream, tx: Sender<AppEvent>) {
     let send = |e: SessionEvent| tx.send(AppEvent::Session(e)).is_ok();
     // Asked after the first message: the asker was alive to send it.
     let sandboxed = || crate::platform::sandboxed(crate::platform::peer_pid(&s));
+    if !matches!(first, Ok(ClientMsg::Control { req: crate::control::Request::Occupied, .. }))
+        && crate::platform::peer_pid(&s).is_some_and(|pid| crate::project::foreign_peer(pid, name()))
+    {
+        let msg = "agents can only access their own project";
+        if matches!(first, Ok(ClientMsg::Control { .. })) {
+            crate::control::reply(&mut s, &crate::control::Reply { code: 1, err: msg.into(), ..Default::default() });
+        } else {
+            let _ = write_frame(&mut s, BYE, msg.as_bytes());
+        }
+        return;
+    }
     match first {
         // In control, it could type into any agent: outside its sandbox.
         Ok(ClientMsg::Hello { .. }) if sandboxed() => {
@@ -1015,6 +1037,7 @@ pub fn send_once(session: &str, msg: &ClientMsg) -> Result<bool, String> {
 /// How an attached client ended.
 pub enum Ended {
     Bye(String),
+    Switch(String),
     Lost,
     /// The server hung up without a word: a build that predates this kind
     /// of client.
@@ -1083,7 +1106,11 @@ impl Drop for DetachInput {
 pub fn run_client(mut s: UnixStream, cols: u16, rows: u16, mode: Mode) -> io::Result<Ended> {
     let hello = match mode {
         Mode::Control(spawn) => {
-            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+            let cwd = if crate::project::is_project(name()) {
+                crate::project::root(name()).map_err(io::Error::other)?
+            } else {
+                std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"))
+            };
             ClientMsg::Hello { protocol: PROTOCOL, cols, rows, cwd, spawn }
         }
         Mode::View => ClientMsg::View { protocol: PROTOCOL, cols, rows },
@@ -1107,6 +1134,7 @@ pub fn run_client(mut s: UnixStream, cols: u16, rows: u16, mode: Mode) -> io::Re
                 out.write_all(&p)?;
                 out.flush()?;
             }
+            Ok((SWITCH, p)) => return Ok(Ended::Switch(String::from_utf8_lossy(&p).into_owned())),
             Ok((BYE, p)) => return Ok(Ended::Bye(String::from_utf8_lossy(&p).into_owned())),
             Ok(_) => {}
             Err(_) => return Ok(Ended::Lost),

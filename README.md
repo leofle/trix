@@ -7,7 +7,7 @@ A terminal workspace for coding agents. Run Claude Code, Codex, Grok, OpenCode, 
 ![trix demo: starting trix in a project and working with agents side by side](assets/trix.gif)
 
 **Get started:** [Install](#install) · [Quick start](#quick-start) · [Keys](#keys) · [macOS](#macos) · [Supported agents](#supported-agents) · [Codex](#codex)<br>
-**Features:** [Search](#search) · [Runnable worktrees](#runnable-worktrees) · [Review](#review) · [Clone](#clone) · [Agent control](#agent-control) · [Triage](#triage) · [Layouts](#layouts) · [Restore](#restore) · [Sessions](#sessions) · [Viewers](#viewers) · [Context gauge](#context-gauge) · [Cost and tokens](#cost-and-tokens)<br>
+**Features:** [Projects](#projects) · [Search](#search) · [Runnable worktrees](#runnable-worktrees) · [Review](#review) · [Clone](#clone) · [Agent control](#agent-control) · [Triage](#triage) · [Layouts](#layouts) · [Restore](#restore) · [Sessions](#sessions) · [Viewers](#viewers) · [Context gauge](#context-gauge) · [Cost and tokens](#cost-and-tokens)<br>
 **Configure:** [Settings](#settings) · [Config](#config) · [Environment variables](#environment-variables) · [Themes](#themes) · [Your instructions](#your-instructions)<br>
 **Reference:** [Security](#security) · [Troubleshooting](#troubleshooting) · [Development](#development) · [License](#license)
 
@@ -346,7 +346,7 @@ trix layout rm work-layout
 - **Theme in agent panes** is on by default: a theme of trix's own paints the panes, and Claude, Grok and OpenCode take it too. Off, trix's bars and sidebar keep the theme, but the panes keep your terminal's colors (and its window transparency), and the agents keep their own themes. It does nothing while trix follows Omarchy's theme, which themes the terminal itself.
 - **Needs-you strip** sets the color of the bar that says another agent needs you: the theme's red, orange, yellow, green, cyan, accent or magenta, so it follows a theme switch, or the `#rrggbb` your config names.
 - **Sidebar** (wide, narrow or icons) and **sidebar cards** (full or compact) do the same as `alt+m` and `alt+c`, and are remembered the same way.
-- **Nerd Font icons** is off by default. On, the pane pin comes from a Nerd Font. The row shows the pin as it will look, so if it shows as a box, your font isn't a Nerd Font: leave it off.
+- **Nerd Font icons** is off by default. Sidebar cards and pane titles use colored ASCII badges such as `CLA`, `CDX` and `GEM`. The setting previews the Codex badge. If the icon looks like a box, leave this off.
 - **New ones start as** picks the agent `alt+n`'s form starts on: claude (the default), codex, grok, opencode, cursor, copilot, muse, gemini, antigravity, amp, shell, or *last*, the one you started last. **New ones in a worktree** ticks the form's worktree box to begin with.
 - **Bring back the last workspace** is what a fresh trix does with the workspace saved last time: *ask* (the default), *always* bring it back, or *never*, starting fresh (see [Restore](#restore)).
 - **Notify me** sets whether you hear about an agent you're not looking at when it needs you and when it's done, and whether that comes as a desktop notification, with the terminal bell, or both.
@@ -391,7 +391,7 @@ kinds = ["claude", "codex", "opencode", "shell"]  # alt+n's kind row; the rest g
 panes = false                     # keep the panes in the terminal's colors (on by default)
 
 [ui]
-nerd_font = true                  # draw icons from a Nerd Font (off by default: plain Unicode)
+nerd_font = false                 # ASCII agent badges. Enable for Nerd Font icons
 scrollback = 5000                 # lines each pane keeps to scroll back through and search (10000 by default, 0 to 100000)
 
 [workspace]
@@ -434,7 +434,7 @@ on_close = "ask"                  # closing a worktree's last agent offers to re
 idle_after = "8h"                 # when `trix ls` flags a session left alone: like 30m, 8h or 1d (default), or "off"
 ```
 
-- **Keys.** The actions are `new`, `jump`, `next`, `prev`, `attention`, `grid`, `sidebar`, `mini_sidebar`, `compact`, `search`, `broadcast`, `review`, `clone`, `rename`, `close`, `menu`, `select`, `detach`, `help`, `settings` and `quit`. Naming an action replaces its keys; the actions you leave out keep theirs.
+- **Keys.** The actions are `new`, `projects`, `jump`, `next`, `prev`, `attention`, `grid`, `sidebar`, `mini_sidebar`, `compact`, `search`, `broadcast`, `review`, `clone`, `rename`, `close`, `menu`, `select`, `detach`, `help`, `settings` and `quit`. Naming an action replaces its keys; the actions you leave out keep theirs.
   - A key is `alt`, `ctrl` and/or `shift` plus a letter, a symbol, a named key (`up`, `pgdn`, `enter`, `space`, `plus`…) or `f1`–`f12`. It needs `alt` or `ctrl`, so it can't swallow what you type into agents; only an F-key may stand alone. `super`/`cmd` is refused, because terminals don't pass it on.
   - A key you bind is yours: an action that has it only by default goes without it (with `new = "alt+l"`, clone has no key), so a default trix adds later never breaks your file. Two of your own bindings on one key are an error, and so is a key in jump's range.
   - The footer, the help (`alt+?`) and the other hints show the keys you chose.
@@ -566,11 +566,42 @@ The same logs the [context gauge](#context-gauge) reads have every turn's tokens
 - Viewers stay when the controller detaches, and keep seeing live output. When the workspace quits or is killed, they're told and let go.
 - Viewers don't mark anything as seen, and they don't receive clipboard copies made in the controller.
 
+### Projects
+
+Press **`alt+p`** and choose **New project** or press `n`. Give it a name, then use `tab` to choose an existing folder or enter a path to create. Leave Folder blank to use the suggested path. From another project, the suggestion puts the new folder beside it. Press `enter` to create and open the project, then `alt+n` to add agents.
+
+Use `alt+p` again to switch projects or return to `default`. The previous project's agents keep running. The top bar shows which workspace you're in. Each project has its own agent names and numbers, search, broadcasts, layouts, triage cases and saved workspace.
+
+To delete a project, press **`alt+p`**, highlight it, then press **`d`** or **`Delete`**. Read the warning, type the project name and press `enter`. Press `esc` to cancel. Deletion stops all of its agents and removes the saved workspace, layouts and triage cases. Deleting the active project returns you to `default`. The default workspace can't be deleted.
+
+**The project folder stays by default.** Trix removes clean worktrees the project created, including their ignored files and merged branches. It preserves unmerged branches, borrowed worktrees and worktrees with changes or other users. Check any worktrees left behind with `trix worktrees`.
+
+To also erase the folder, toggle the checkbox with `tab` and type `delete NAME`. **This permanently removes everything in that folder, including uncommitted files and local Git history.** Trix refuses to erase protected or shared folders and folders with remaining worktrees. If a check fails during cleanup, agents may already have stopped and clean worktrees may already have been removed.
+
+From a terminal outside trix you can also run these commands.
+
+```sh
+trix project create shop ~/code/shop
+trix project create docs               # uses ./docs
+trix project ls
+trix project open shop claude codex    # omit the agent kinds to just open it
+trix -s shop spawn shell --name build  # starts in ~/code/shop
+trix -s shop ls --json
+trix project delete shop               # confirm by typing shop, keep ~/code/shop
+trix project delete docs --files       # confirm by typing delete docs, erase ./docs
+```
+
+A project uses a dedicated [session](#sessions) of the same name. Choose an unused session name other than `default`. Trix stores a link to the folder under `$XDG_STATE_HOME/trix/projects/` (normally `~/.local/state/trix/projects/`). The link stays when the last agent closes.
+
+**Agent visibility.** Project panes can list, watch and control only their own project's agents, even with `ls --all` or an explicit `-s`. Panes outside a project can't target its agents either. Agents they start inherit their workspace. You can still manage all projects from an outside terminal. Worktree checks still protect directories in use elsewhere.
+
+This boundary applies to Trix commands. The folder is the starting directory. Programs still have their normal access to files and processes under your OS account. Settings and monthly spend remain shared.
+
 ### Sessions
 
 Without `-s` you get the default session. `-s <name>` (or `--session <name>`) picks another one: letters, digits, `-` and `_`, up to 32 characters. Each session is its own server, with `session-<name>.sock`, `hooks-<name>.sock` and `server-<name>.log` in the runtime folder and `workspace-<name>.json` for restore, so killing or restoring one never touches another. A named session shows its name in the top bar, the terminal title and its desktop notifications.
 
-`trix ls` without `-s` lists every running session. Inside a pane, `TRIX_SESSION` holds the pane's session, so `trix ls` and `trix kill` there act on that session; `trix ls --all` lists every session from there too (with `--json`, as an array of each session's listing).
+`trix ls` without `-s` lists every running session. Inside a pane, `TRIX_SESSION` holds the pane's session, so `trix ls` and `trix kill` there act on that session; `trix ls --all` lists the sessions visible under [project visibility rules](#projects) (with `--json`, as an array of each session's listing).
 
 **Left alone.** Each session's line in `trix ls` says how long it has been since its controlling terminal left and how long nobody and nothing has used it: `trix · sidebar · 4 agents · … · detached 27h · idle 27h`. Something happening means an agent working, typing into it, or a `trix send` or `trix spawn`; an agent's output alone doesn't count, because programs redraw on their own. A session with a terminal attached is never idle (watching with `trix view` doesn't count). Times are wall-clock, so a night with the laptop closed counts. A session idle longer than `[session] idle_after` (a day by default) gets a line saying so, with `trix -s <name>` to look and `trix kill -s <name>` to stop it; stopping loses nothing, since [restore](#restore) brings it back. An agent that has needed you for longer than that is flagged first, with a `!`. `trix ls --json` has the same as `attached`, `detached_seconds`, `idle_seconds` and `started_seconds`.
 
@@ -615,6 +646,7 @@ The sidebar size you pick with `alt+m`, and what `alt+c` chose, are kept separat
 
 | key | action |
 | --- | --- |
+| `alt+p` | open or create a [project](#projects) |
 | `alt+n` | new agent (kind, folder, first prompt, worktree). The kind row has claude · codex · shell · custom command, then *more ▸*, which opens in place as `→` reaches it: grok · opencode · cursor · copilot · muse · gemini · antigravity · amp (the row scrolls to the ones that don't fit). A kind picked from *more* shows in its place. `c` `x` `g` `o` `u` `p` `m` `i` `a` `e` `s` pick claude, codex, grok, opencode, cursor, copilot, muse, gemini, antigravity, amp, shell, under *more* or not. `[new] kinds` sets the row (see [Config](#config)). The Folder field lists folders under it: the ones that complete the path you type (`tab` completes, as a shell does), and ones proposed before you type, which a word narrows: where agents are open, where you started some before, and the git repositories beside this one. `↑↓` pick, `enter` or a click takes one |
 | `alt+1…9` / `alt+j` `alt+k` | jump / next / previous |
 | `alt+a` | next agent that needs you |

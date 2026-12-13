@@ -64,6 +64,7 @@ pub enum AppEvent {
     Kept(Vec<crate::offer::Found>),
     /// The close dialog's `r` took its worktrees away, or didn't.
     Cleaned(Vec<Result<String, String>>),
+    ProjectDeleted(Result<crate::project::delete::Report, String>),
     /// Attach / detach / control traffic; handled by the server loop.
     Session(SessionEvent),
 }
@@ -309,6 +310,9 @@ pub struct Search {
 
 pub enum Modal {
     New(NewForm),
+    Projects { items: Vec<(String, PathBuf)>, sel: usize },
+    DeleteProject { plan: crate::project::delete::Plan, input: TextInput },
+    NewProject { base: PathBuf, fields: [TextInput; 2], field: usize },
     Search(Search),
     Broadcast(TextInput, BroadcastTarget),
     Rename(u32, TextInput),
@@ -632,6 +636,8 @@ pub struct App {
     pub quit: bool,
     /// alt+d: let the client go, keep everything running.
     pub detach: bool,
+    pub switch_project: Option<String>,
+    pub delete_self: Option<(crate::project::delete::Plan, std::fs::File)>,
     pub dirty: bool,
     pub started: Instant,
     /// When someone was last here and something last happened, in
@@ -772,6 +778,8 @@ impl App {
             hits: HitMap::default(),
             quit: false,
             detach: false,
+            switch_project: None,
+            delete_self: None,
             dirty: true,
             search_due: None,
             last_search: None,
@@ -2946,6 +2954,10 @@ impl App {
             AppEvent::Offer(token, found) => self.on_offer(token, found),
             AppEvent::Kept(found) => self.on_kept(found),
             AppEvent::Cleaned(done) => self.on_cleaned(done),
+            AppEvent::ProjectDeleted(result) => match result {
+                Ok(report) => self.toast(report.message, if report.kept { ToastKind::Info } else { ToastKind::Good }),
+                Err(e) => self.toast(e, ToastKind::Bad),
+            },
         }
     }
 
@@ -3099,6 +3111,12 @@ impl App {
     fn run(&mut self, action: Action, n: usize) {
         match action {
             Action::New => self.open_new(),
+            Action::Projects => {
+                let mut items = crate::project::list();
+                items.insert(0, (crate::session::DEFAULT.into(), PathBuf::new()));
+                let sel = items.iter().position(|(name, _)| name == crate::session::name()).unwrap_or(0);
+                self.modal = Some(Modal::Projects { items, sel });
+            }
             Action::Jump => self.focus_number(n + 1),
             Action::Next | Action::Prev => self.step_focus(action == Action::Next),
             Action::Attention => self.next_attention(),
@@ -3311,6 +3329,8 @@ impl App {
                         _ => {}
                     }
                 }
+                Modal::DeleteProject { input, .. } => input.insert(s.lines().next().unwrap_or("")),
+                Modal::NewProject { fields, field, .. } => fields[*field].insert(s.lines().next().unwrap_or("")),
                 Modal::Broadcast(t, _) | Modal::Rename(_, t) => t.insert(&s.replace('\n', " ")),
                 Modal::Search(q) => {
                     q.input.insert(s.lines().next().unwrap_or(""));
@@ -3644,6 +3664,11 @@ impl App {
                 self.modal_key(press(KeyCode::Enter));
             }
             (DialogHit::Target(to), Some(Modal::Broadcast(_, target))) => *target = to,
+            (DialogHit::Field(i), Some(Modal::NewProject { field, .. })) => *field = i,
+            (DialogHit::Result(i), Some(Modal::Projects { sel, .. })) => {
+                *sel = i;
+                self.modal_key(press(KeyCode::Enter));
+            }
             (DialogHit::Result(i), Some(Modal::Search(s))) => {
                 s.sel = i;
                 self.modal_key(press(KeyCode::Enter));
@@ -3720,6 +3745,77 @@ impl App {
             return;
         }
         match modal {
+            Modal::Projects { .. } | Modal::NewProject { .. } | Modal::DeleteProject { .. } if self.dialog_hidden.get() => {}
+            Modal::Projects { items, sel } => match k.code {
+                KeyCode::Down | KeyCode::Tab => *sel = (*sel + 1) % (items.len() + 1),
+                KeyCode::Up | KeyCode::BackTab => *sel = (*sel + items.len()) % (items.len() + 1),
+                KeyCode::Delete | KeyCode::Char('d') if *sel > 0 && *sel < items.len() => {
+                    match crate::project::delete::Plan::new(&items[*sel].0) {
+                        Ok(plan) => {
+                            self.dialog_hidden.set(true); // Wait for the warning to be drawn.
+                            self.modal = Some(Modal::DeleteProject { plan, input: TextInput::default() });
+                        }
+                        Err(e) => self.toast(e, ToastKind::Bad),
+                    }
+                }
+                KeyCode::Enter if *sel < items.len() => {
+                    let name = &items[*sel].0;
+                    if name != crate::session::DEFAULT && let Err(e) = crate::project::root(name) {
+                        self.toast(e, ToastKind::Bad);
+                        return;
+                    }
+                    self.switch_project = (name != crate::session::name()).then(|| name.clone());
+                    self.modal = None;
+                }
+                KeyCode::Enter | KeyCode::Char('n' | '+') => {
+                    // A second project defaults to a sibling, outside the first project.
+                    let base = crate::project::root(crate::session::name()).ok()
+                        .and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_else(|| self.start_dir.clone());
+                    self.modal = Some(Modal::NewProject { base, fields: Default::default(), field: 0 });
+                }
+                _ => {}
+            },
+            Modal::DeleteProject { plan, input } => match k.code {
+                KeyCode::Tab | KeyCode::BackTab => {
+                    plan.files = !plan.files;
+                    *input = TextInput::default();
+                    self.dialog_hidden.set(true);
+                }
+                KeyCode::Enter if input.text == plan.confirmation() => {
+                    let Some(Modal::DeleteProject { plan, .. }) = self.modal.take() else { return };
+                    if plan.name == crate::session::name() {
+                        match plan.begin() {
+                            Ok(guard) => self.delete_self = Some((plan, guard)),
+                            Err(e) => self.toast(e, ToastKind::Bad),
+                        }
+                    } else {
+                        // The target's cleanup may ask this server who is using a worktree.
+                        let tx = self.tx.clone();
+                        self.toast(format!("deleting project {}…", plan.name), ToastKind::Info);
+                        std::thread::spawn(move || {
+                            let _ = tx.send(AppEvent::ProjectDeleted(plan.execute()));
+                        });
+                    }
+                }
+                KeyCode::Enter => self.toast("type the confirmation exactly to delete", ToastKind::Bad),
+                _ => { input.key(&k); }
+            },
+            Modal::NewProject { base, fields, field } => match k.code {
+                KeyCode::Tab | KeyCode::BackTab | KeyCode::Down | KeyCode::Up => *field = 1 - *field,
+                KeyCode::Enter => {
+                    let name = fields[0].text.trim();
+                    let folder = fields[1].text.trim();
+                    let path = base.join(expand(if folder.is_empty() { name } else { folder }));
+                    match crate::project::create(name, &path) {
+                        Ok(_) => {
+                            self.switch_project = Some(name.to_owned());
+                            self.modal = None;
+                        }
+                        Err(e) => self.toast(e, ToastKind::Bad),
+                    }
+                }
+                _ => { fields[*field].key(&k); }
+            },
             // Keys it doesn't show do nothing: no trusting what you can't read.
             Modal::TrustSetup(_) if self.dialog_hidden.get() => {}
             Modal::TrustSetup(ask) => {
@@ -4865,7 +4961,7 @@ pub fn make_worktree(dir: &Path, name: &str) -> anyhow::Result<(PathBuf, String,
 /// True only when `path` is a live linked git worktree whose toplevel is
 /// `path` itself — not a plain leftover folder (where git would walk up to
 /// the main checkout) and not a folder with a broken `.git` file.
-fn is_git_worktree(path: &Path) -> bool {
+pub(crate) fn is_git_worktree(path: &Path) -> bool {
     if !path.join(".git").is_file() {
         return false;
     }
@@ -4917,6 +5013,7 @@ fn make_worktree_at(dir: &Path, name: &str, base: Option<&str>) -> anyhow::Resul
     if let Err(e) = crate::worktree::ensure_locked(&path) {
         eprintln!("trix: couldn't lock the worktree {}: {e}", path.display());
     }
+    crate::project::delete::track_tree(&path);
     Ok((path, branch, false))
 }
 

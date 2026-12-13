@@ -390,8 +390,10 @@ fn repos(all: bool, cwd: &Path, seen: &crate::worktree::Seen) -> Vec<PathBuf> {
     let mut dirs = vec![cwd.to_path_buf()];
     if all {
         dirs.extend(seen.dirs());
-        dirs.extend(crate::worktree::ledger_dirs());
-        dirs.extend(crate::state::load_prefs().recent_dirs.into_iter().map(PathBuf::from));
+        if crate::project::caller().is_none() || crate::project::list().is_empty() {
+            dirs.extend(crate::worktree::ledger_dirs());
+            dirs.extend(crate::state::load_prefs().recent_dirs.into_iter().map(PathBuf::from));
+        }
     }
     let mut out: Vec<PathBuf> = Vec::new();
     for d in dirs.iter().filter(|d| d.is_dir()) {

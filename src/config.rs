@@ -140,8 +140,8 @@ impl Default for CostOpts {
 /// How trix draws its own icons, and what its panes keep.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Ui {
-    /// The terminal's font is a Nerd Font, so its icons can be drawn (the
-    /// pane pin). Off, plain Unicode that every font has.
+    /// Use Nerd Font glyphs for agent badges, pins and branches. The
+    /// default uses ASCII badges and standard Unicode symbols.
     pub nerd_font: bool,
     /// Lines of scrollback each pane keeps. Memory goes with it: a full
     /// pane is about 24 bytes a cell.
@@ -744,6 +744,7 @@ fn toml_error(text: &str, e: &toml::de::Error) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     New,
+    Projects,
     Jump,
     Next,
     Prev,
@@ -768,8 +769,9 @@ pub enum Action {
 }
 
 impl Action {
-    pub const ALL: [Action; 22] = [
+    pub const ALL: [Action; 23] = [
         Action::New,
+        Action::Projects,
         Action::Jump,
         Action::Next,
         Action::Prev,
@@ -796,6 +798,7 @@ impl Action {
     pub fn name(self) -> &'static str {
         match self {
             Action::New => "new",
+            Action::Projects => "projects",
             Action::Jump => "jump",
             Action::Next => "next",
             Action::Prev => "prev",
@@ -823,6 +826,7 @@ impl Action {
     fn defaults(self) -> &'static [&'static str] {
         match self {
             Action::New => &["alt+n"],
+            Action::Projects => &["alt+p"],
             Action::Jump => &["alt+1..9"],
             Action::Next => &["alt+j", "alt+down"],
             Action::Prev => &["alt+k", "alt+up"],

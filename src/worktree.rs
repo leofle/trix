@@ -642,12 +642,26 @@ fn parse_listing(reply: &str) -> Option<Listing> {
     Some(Listing { agents, pending })
 }
 
+/// A pane checking for removable worktrees needs to know which directories
+/// are in use, even across project boundaries. Include the ancestors of both
+/// spellings, as in inside_canon. A hash collision only keeps a tree.
+pub fn occupied(dirs: impl Iterator<Item = PathBuf>) -> BTreeSet<String> {
+    let mut used = BTreeSet::new();
+    for dir in dirs {
+        for path in std::iter::once(&dir).chain(dir.canonicalize().ok().iter()) {
+            used.extend(path.ancestors().map(|p| crate::hooks::short_hash(&p.to_string_lossy())));
+        }
+    }
+    used
+}
+
 /// What a session that isn't this one came to, when asked.
 #[derive(Clone, Debug)]
 enum Answer {
     /// Its server answered with this (`parse_listing`), or with something
     /// that isn't a listing (`None`).
     Listed(Option<Listing>),
+    Protected(BTreeSet<String>),
     /// It's there and didn't answer in time.
     Silent,
     /// No server.
@@ -698,6 +712,12 @@ fn users_from(tree: &Path, me: &str, seen: &Elsewhere) -> Vec<String> {
                     out.push(format!("{} in session {s}'s restore offer", names(&offered)));
                 }
             }
+            Answer::Protected(dirs) => {
+                served.insert(s.clone());
+                if [tree, &canon].iter().any(|p| dirs.contains(&crate::hooks::short_hash(&p.to_string_lossy()))) {
+                    out.push("in use by another workspace".into());
+                }
+            }
             Answer::Listed(None) | Answer::Silent => {
                 served.insert(s.clone());
                 out.push(format!("session {s}, which didn't say whether it uses this worktree (try again)"));
@@ -736,7 +756,15 @@ fn gather(me: &str) -> Elsewhere {
     if cfg!(test) {
         return SEEN.with(|s| s.borrow().clone());
     }
-    let saved = crate::state::saved_workspaces();
+    let mut saved = crate::state::saved_workspaces();
+    // A server can also report a conflict back to a pane (spawn, close).
+    let scoped = !me.is_empty() || crate::project::caller().is_some();
+    let private = |s: &str| scoped && crate::project::crosses(crate::session::name(), s);
+    for (_, workspace) in saved.iter_mut().filter(|(s, _)| private(s)) {
+        for agent in &mut workspace.agents {
+            agent.name = "another agent".into();
+        }
+    }
     let mut known: BTreeSet<String> = crate::session::candidates().into_iter().collect();
     known.extend(saved.iter().map(|(s, _)| s.clone()));
     known.extend(read_ledger(&state_dir()).into_values().flat_map(|l| l.sessions));
@@ -744,9 +772,21 @@ fn gather(me: &str) -> Elsewhere {
         .into_iter()
         .filter(|s| s != me)
         .map(|s| {
-            let ask = ClientMsg::Control { protocol: crate::control::CONTROL, from: None, req: crate::control::Request::List { json: true } };
+            let protected = me.is_empty() && private(&s);
+            let req = if protected { crate::control::Request::Occupied } else { crate::control::Request::List { json: true } };
+            let ask = ClientMsg::Control { protocol: crate::control::CONTROL, from: None, req };
             let answer = match crate::session::ask(&s, &ask) {
-                Ok(Some(text)) => Answer::Listed(parse_listing(&text)),
+                Ok(Some(text)) if protected => serde_json::from_str::<crate::control::Reply>(&text).ok()
+                    .and_then(|r| serde_json::from_str(&r.out).ok()).map_or(Answer::Silent, Answer::Protected),
+                Ok(Some(text)) => {
+                    let mut listing = parse_listing(&text);
+                    if private(&s) && let Some(l) = &mut listing {
+                        for (name, _) in &mut l.agents { *name = "another agent".into(); }
+                        for (name, _) in l.pending.iter_mut().flatten() { *name = "another agent".into(); }
+                    }
+                    Answer::Listed(listing)
+                }
+                Ok(None) if protected && crate::session::connect_to(&s).is_some() => Answer::Silent,
                 Ok(None) => Answer::Gone,
                 Err(()) => Answer::Silent,
             };
@@ -814,6 +854,10 @@ impl Others {
     }
 }
 
+pub fn users_except(tree: &Path, session: &str) -> Vec<String> {
+    users_from(tree, session, &gather(session))
+}
+
 pub fn seen() -> Seen {
     Seen(gather(""))
 }
@@ -834,7 +878,9 @@ impl Seen {
                 out.extend(l.pending.iter().flatten().map(|(_, c)| c.clone()));
             }
         }
-        out.extend(self.0.saved.iter().flat_map(|(_, w)| w.agents.iter().map(|a| a.cwd.clone())));
+        let pane = crate::project::caller();
+        let visible = |name: &str| pane.as_ref().is_none_or(|s| !crate::project::crosses(s, name));
+        out.extend(self.0.saved.iter().filter(|(s, _)| visible(s)).flat_map(|(_, w)| w.agents.iter().map(|a| a.cwd.clone())));
         out
     }
 }
@@ -1419,6 +1465,20 @@ mod tests {
         let ledger = read_ledger(&dir);
         assert!(!ledger.contains_key(&a.display().to_string()), "nobody else had it");
         assert_eq!(ledger[&b.display().to_string()].sessions, BTreeSet::from(["two".to_string()]), "another session's stays");
+    }
+
+    #[test]
+    fn a_private_project_can_protect_a_worktree_without_naming_its_agents() {
+        let root = temp("occupied");
+        let tree = root.join("tree");
+        let link = root.join("link");
+        std::fs::create_dir_all(tree.join("src")).unwrap();
+        std::os::unix::fs::symlink(&tree, &link).unwrap();
+        let dirs = occupied([link.join("src")].into_iter());
+        let seen = Elsewhere { answers: vec![("other".into(), Answer::Protected(dirs))], ..Elsewhere::default() };
+        assert_eq!(users_from(&tree, "", &seen), ["in use by another workspace"]);
+        assert_eq!(users_from(&link, "", &seen), ["in use by another workspace"]);
+        assert!(users_from(&root.join("free"), "", &seen).is_empty());
     }
 
     fn listed(json: &str) -> Answer {
