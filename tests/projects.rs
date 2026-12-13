@@ -121,8 +121,13 @@ impl Workspace {
             cmd.arg("--files");
         }
         let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-        writeln!(child.stdin.take().unwrap(), "{confirmation}").unwrap();
-        child.wait_with_output().unwrap()
+        let written = writeln!(child.stdin.take().unwrap(), "{confirmation}");
+        let output = child.wait_with_output().unwrap();
+        // A refusal can exit before reading the confirmation.
+        if let Err(e) = written {
+            assert!(e.kind() == std::io::ErrorKind::BrokenPipe && !output.status.success(), "writing confirmation: {e}");
+        }
+        output
     }
 
     fn repo(&self, name: &str) -> PathBuf {

@@ -921,7 +921,7 @@ impl Planned {
                     drain_on_exit: true,
                     env,
                 };
-                let pty = tty::new(&opts, window_size(size), id as u64)?;
+                let pty = open_pty(&opts, window_size(size), id as u64)?;
                 let pid = pty.child().id();
                 let master = pty.file().try_clone()?;
                 let listener = Listener { id, tx, muted: Arc::new(AtomicBool::new(false)) };
@@ -2653,6 +2653,22 @@ fn muse_settings_manage_hooks(settings: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(settings).is_ok_and(|v| v.get("managed_hooks_path").is_some_and(|p| !p.is_null()))
 }
 
+pub(crate) fn open_pty(opts: &tty::Options, size: WindowSize, id: u64) -> std::io::Result<tty::Pty> {
+    let open = || tty::new(opts, size, id);
+    if cfg!(target_os = "macos") { retry_macos_pty(open) } else { open() }
+}
+
+// macOS picks a PTY slot and claims it in separate steps. A concurrent
+// close can prevent the slot table growing (ENXIO), or another open can
+// claim the slot first (EREDRIVEOPEN). Try once more to pick a fresh slot.
+fn retry_macos_pty<T>(mut open: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    const EREDRIVEOPEN: i32 = -6;
+    match open() {
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ENXIO | EREDRIVEOPEN)) => open(),
+        result => result,
+    }
+}
+
 pub(crate) fn window_size((cols, lines): (u16, u16)) -> WindowSize {
     WindowSize { num_cols: cols, num_lines: lines, cell_width: 9, cell_height: 18 }
 }
@@ -3026,6 +3042,28 @@ pub(crate) fn test_agent_on(kind: Kind, tx: Sender<AppEvent>) -> Agent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_pty_retries_only_slot_races_and_only_once() {
+        let check = |codes: &[i32], expected: i32, attempts: usize| {
+            let mut calls = 0;
+            let result = retry_macos_pty(|| {
+                calls += 1;
+                match codes[calls - 1] {
+                    0 => Ok(()),
+                    code => Err(std::io::Error::from_raw_os_error(code)),
+                }
+            });
+            assert_eq!(calls, attempts);
+            assert_eq!(result.err().map(|e| e.raw_os_error().unwrap()).unwrap_or(0), expected);
+        };
+        check(&[0], 0, 1);
+        check(&[6, 0], 0, 2);
+        check(&[-6, 0], 0, 2);
+        check(&[6, -6], -6, 2);
+        check(&[-6, libc::EMFILE], libc::EMFILE, 2);
+        check(&[libc::EACCES], libc::EACCES, 1);
+    }
 
     fn hook(source: &str, event: &str, tool: Option<&str>, detail: Option<&str>) -> HookMsg {
         HookMsg {
