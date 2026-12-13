@@ -410,3 +410,182 @@ fn cleanup_checks_pre_1_8_sessions_that_only_understand_list() {
     assert!(!trees.join("free").exists() && trees.join("busy/.git").exists());
     assert!(!String::from_utf8_lossy(&out.stdout).contains("private-name"));
 }
+
+fn fake_codex(w: &Workspace, script: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = w.root.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let file = bin.join("codex");
+    fs::write(&file, format!("#!/bin/sh\nset -eu\n{script}\n")).unwrap();
+    fs::set_permissions(file, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn mission(w: &Workspace, id: &str) -> serde_json::Value {
+    serde_json::from_str(&w.run(&["-s", "shop", "mission", "show", id, "--json"])).unwrap()
+}
+
+#[test]
+fn mission_approves_parallel_work_and_verifies_the_final_branch() {
+    let mut w = disposable("team");
+    let repo = w.repo("shop");
+    let plan = r#"
+[[task]]
+id="api"
+prompt="Build API"
+[[task]]
+id="ui"
+prompt="Build UI"
+[[task]]
+id="final"
+prompt="Integrate and verify"
+after=["api","ui"]
+"#;
+    fs::write(w.root.join("plan.toml"), plan).unwrap();
+    fake_codex(
+        &w,
+        r#"
+exec >> "$HOME/run.log" 2>&1
+id=${TRIX_AGENT_NAME%%-*}
+key=${TRIX_AGENT_NAME#*-}
+key=${key%-*}
+echo "$key $PWD"
+for last do :; done
+printf '%s' "$last" > "$HOME/$key.prompt"
+mission() { "$TEST_TRIX" mission "$@"; }
+git config user.email test@example.org
+git config user.name Test
+case "$key" in
+planner)
+  mission plan "$id" < "$HOME/plan.toml"
+  if mission approve "$id"; then exit 2; fi
+  touch "$HOME/proposed"
+  ;;
+api|ui)
+  touch "$HOME/$key.active"
+  while [ ! -f "$HOME/go" ]; do sleep 0.03; done
+  echo "$key" > "$key.txt"
+  if mission done "$id" "$key" "too soon"; then exit 2; fi
+  git add "$key.txt"
+  git commit -qm "$key"
+  git rev-parse HEAD > "$HOME/$key.sha"
+  mission done "$id" "$key" "Finished $key"
+  ;;
+final)
+  test -f api.txt
+  if mission done "$id" final "missing UI"; then exit 2; fi
+  git merge --no-edit "$(cat "$HOME/ui.sha")"
+  test -f ui.txt
+  mission done "$id" final "Both files verified"
+  touch "$HOME/finished"
+  ;;
+esac
+"#,
+    );
+    w.start("shop");
+    let id = w.run(&["-s", "shop", "mission", "start", "Build widgets", "--agent", "codex"]).trim().to_string();
+    until(|| w.root.join("proposed").is_file());
+    assert_eq!(mission(&w, &id)["phase"], "review");
+    assert!(!w.root.join("api.active").exists());
+    let exported = w.run(&["-s", "shop", "mission", "export", &id]);
+    assert!(exported.contains("Build API"));
+    w.run(&["-s", "shop", "mission", "approve", &id]);
+    until(|| w.root.join("api.active").exists() && w.root.join("ui.active").exists());
+    let active = mission(&w, &id);
+    assert_ne!(active["tasks"][0]["folder"], active["tasks"][1]["folder"]);
+    assert_eq!(active["tasks"][2]["status"], "waiting");
+    assert!(!w.command(&["-s", "shop", "mission", "done", &id, "api", "spoof"]).output().unwrap().status.success());
+    w.run(&["-s", "shop", "mission", "pause", &id]);
+    fs::write(w.root.join("go"), "").unwrap();
+    until(|| mission(&w, &id)["tasks"][1]["status"] == "done");
+    assert!(!w.root.join("final.prompt").exists());
+    w.run(&["-s", "shop", "mission", "resume", &id]);
+    until(|| w.root.join("finished").exists());
+    let done = mission(&w, &id);
+    assert_eq!(done["phase"], "complete");
+    assert_eq!(done["tasks"][2]["report"], "Both files verified");
+    let prompt = fs::read_to_string(w.root.join("final.prompt")).unwrap();
+    assert!(prompt.contains("Finished api") && prompt.contains("Finished ui"));
+    assert!(!repo.join("api.txt").exists() && !repo.join("ui.txt").exists());
+    w.run(&["-s", "shop", "kill"]);
+    w.start("shop");
+    assert_eq!(mission(&w, &id)["phase"], "complete");
+    let history = w.root.join(".local/state/trix/missions/projects/shop");
+    assert!(history.join("board.json").exists());
+    assert!(w.delete("shop", false, "shop").status.success());
+    assert!(!history.exists());
+}
+
+#[test]
+fn mission_workflows_remain_private_and_retries_keep_old_work() {
+    let mut w = disposable("retries");
+    w.repo("shop");
+    w.run(&["project", "create", "other"]);
+    w.start("other");
+    w.start("shop");
+    fs::write(w.root.join("jobs.toml"), "[[task]]\nid='check'\nprompt='Check the feature'\n").unwrap();
+    fake_codex(
+        &w,
+        r#"
+id=${TRIX_AGENT_NAME%%-*}
+if [ ! -e "$HOME/first" ]; then
+  touch "$HOME/first"
+  echo "draft" > draft.txt
+  "$TEST_TRIX" mission fail "$id" check "blocked"
+else
+  "$TEST_TRIX" mission done "$id" check "ready"
+fi
+"#,
+    );
+    let id = w.run(&["-s", "shop", "mission", "start", "Private project work", "--file", "jobs.toml", "--agent", "codex"]).trim().to_string();
+    assert_eq!(w.run(&["-s", "other", "mission", "ls", "--json"]).trim(), "[]");
+    assert!(!w.command(&["-s", "other", "mission", "approve", &id]).output().unwrap().status.success());
+    assert_eq!(mission(&w, &id)["phase"], "review");
+    assert!(!w.root.join("first").exists());
+    w.run(&["-s", "shop", "mission", "approve", &id]);
+    until(|| mission(&w, &id)["tasks"][0]["status"] == "failed");
+    let before = mission(&w, &id);
+    let first = PathBuf::from(before["tasks"][0]["folder"].as_str().unwrap());
+    w.run(&["-s", "shop", "mission", "retry", &id, "check"]);
+    until(|| mission(&w, &id)["phase"] == "complete");
+    let after = mission(&w, &id);
+    assert_ne!(after["tasks"][0]["folder"], before["tasks"][0]["folder"]);
+    assert!(first.join("draft.txt").is_file());
+    assert!(w.delete("shop", false, "shop").status.success());
+    assert!(first.join("draft.txt").is_file());
+}
+
+#[test]
+fn cancelling_an_inflight_mission_does_not_launch_a_pane() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut w = disposable("cancel-mission");
+    w.repo("shop");
+    fake_codex(&w, "touch \"$HOME/launched\"");
+    let git = w.root.join("bin/git");
+    fs::write(
+        &git,
+        r#"#!/bin/sh
+case "$*" in
+  *"worktree add"*)
+    touch "$HOME/checkout"
+    n=0
+    while [ ! -e "$HOME/go" ]; do
+      n=$((n+1))
+      [ "$n" -lt 200 ] || exit 1
+      sleep 0.05
+    done ;;
+esac
+exec /usr/bin/git "$@"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(git, fs::Permissions::from_mode(0o755)).unwrap();
+    w.start("shop");
+    let id = w.run(&["-s", "shop", "mission", "start", "Cancel this", "--agent", "codex"]).trim().to_string();
+    until(|| w.root.join("checkout").exists());
+    w.run(&["-s", "shop", "mission", "cancel", &id]);
+    fs::write(w.root.join("go"), "").unwrap();
+    until(|| !w.run(&["-s", "shop", "ls", "--json"]).contains("pending_checkouts"));
+    assert!(!w.root.join("launched").exists());
+    assert_eq!(mission(&w, &id)["phase"], "cancelled");
+    assert!(w.delete("shop", false, "shop").status.success());
+}

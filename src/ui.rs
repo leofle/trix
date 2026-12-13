@@ -381,7 +381,7 @@ fn bottom_bar(f: &mut Frame, app: &App, area: Rect, t: &Theme) -> (Vec<(Rect, Ac
     } else {
         let n = app.selected.len();
         let shown: Vec<(Action, String)> = if app.agents.is_empty() {
-            vec![(Action::New, "new agent".into()), (Action::Projects, "projects".into()), (Action::Help, "keys".into()), (Action::Settings, "settings".into()), (Action::Quit, "quit".into())]
+            vec![(Action::New, "new agent".into()), (Action::Projects, "projects".into()), (Action::Missions, "missions".into()), (Action::Help, "keys".into()), (Action::Settings, "settings".into()), (Action::Quit, "quit".into())]
         } else if n > 0 {
             // What the keys do to the selection now.
             vec![
@@ -399,6 +399,7 @@ fn bottom_bar(f: &mut Frame, app: &App, area: Rect, t: &Theme) -> (Vec<(Rect, Ac
                 (Action::Jump, "jump"),
                 (Action::Grid, "grid"),
                 (Action::Projects, "projects"),
+                (Action::Missions, "missions"),
                 (Action::Broadcast, "broadcast"),
                 (Action::Help, "keys"),
                 (Action::Settings, "settings"),
@@ -1029,7 +1030,7 @@ fn trunc_start(s: &str, max: usize) -> String {
     out.into_iter().rev().collect()
 }
 
-fn trunc(s: &str, max: usize) -> String {
+pub(crate) fn trunc(s: &str, max: usize) -> String {
     if s.width() <= max {
         return s.to_string();
     }
@@ -1689,6 +1690,7 @@ fn empty_state(f: &mut Frame, app: &mut App, area: Rect, t: &Theme) {
     let rows = [
         ("enter".to_string(), "spawn your first agent"),
         (app.key(Action::Projects), "manage projects"),
+        (app.key(Action::Missions), "plan a mission"),
         (app.key(Action::Attention), "jump to who needs you"),
         (app.key(Action::Help), "every shortcut"),
         (app.key(Action::Settings), "theme, sounds, notifications"),
@@ -1711,7 +1713,7 @@ fn empty_state(f: &mut Frame, app: &mut App, area: Rect, t: &Theme) {
 
 // ───────────────────────────── modals ─────────────────────────────
 
-fn centered(area: Rect, w: u16, h: u16) -> Rect {
+pub(crate) fn centered(area: Rect, w: u16, h: u16) -> Rect {
     let w = w.min(area.width.saturating_sub(2));
     let h = h.min(area.height.saturating_sub(2));
     Rect { x: area.x + (area.width - w) / 2, y: area.y + (area.height - h) / 3, width: w, height: h }
@@ -1777,7 +1779,7 @@ impl Rows {
     }
 }
 
-fn modal_block<'a>(title: &'a str, t: &Theme) -> Block<'a> {
+pub(crate) fn modal_block<'a>(title: &'a str, t: &Theme) -> Block<'a> {
     Block::new()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
@@ -1789,7 +1791,7 @@ fn modal_block<'a>(title: &'a str, t: &Theme) -> Block<'a> {
         ]))
 }
 
-fn input_spans(inp: &TextInput, active: bool, placeholder: &str, t: &Theme, max: usize) -> (Vec<Span<'static>>, Option<u16>) {
+pub(crate) fn input_spans(inp: &TextInput, active: bool, placeholder: &str, t: &Theme, max: usize) -> (Vec<Span<'static>>, Option<u16>) {
     if inp.text.is_empty() {
         let mut v = vec![Span::styled(placeholder.to_string(), Style::new().fg(t.muted).add_modifier(Modifier::ITALIC))];
         if active {
@@ -1885,6 +1887,7 @@ fn modal(f: &mut Frame, app: &App, area: Rect, t: &Theme, hits: &mut Vec<(Rect, 
     let Some(m) = &app.modal else { return };
     match m {
         Modal::Menu(_) | Modal::Settings(_) | Modal::Review(_) => {}
+        Modal::Missions(p) => crate::mission::panel::draw(f, app, p, area, t, hits),
         Modal::Preparing(_) | Modal::CheckingDelete(_) => {
             let (title, message, foot) = match m {
                 Modal::Preparing(name) => ("Preparing worktree", format!("Starting {name}…"), "esc cancel launch · any created worktree stays"),
@@ -1960,7 +1963,7 @@ fn modal(f: &mut Frame, app: &App, area: Rect, t: &Theme, hits: &mut Vec<(Rect, 
             let danger = Style::new().fg(t.red).add_modifier(Modifier::BOLD);
             let row = |n| rows.at(n).unwrap();
             f.render_widget(Paragraph::new("All agents will stop. Unsaved work will be lost.").style(danger), row(0));
-            f.render_widget(Paragraph::new("Deletes saved agents, layouts, cases and clean project worktrees,"), row(1));
+            f.render_widget(Paragraph::new("Deletes saved agents, missions, layouts, cases and clean worktrees,"), row(1));
             f.render_widget(Paragraph::new("including ignored files and merged branches. Dirty or shared"), row(2));
             f.render_widget(Paragraph::new("worktrees stay. This cannot be undone."), row(3));
             let y = lines.len() as u16 + 5;
@@ -2332,7 +2335,7 @@ fn modal(f: &mut Frame, app: &App, area: Rect, t: &Theme, hits: &mut Vec<(Rect, 
 
 /// `lines`, each cut to `width` cells. Nothing is dropped: a long command
 /// reads on the next row.
-fn wrapped(lines: &[String], width: usize) -> Vec<String> {
+pub(crate) fn wrapped(lines: &[String], width: usize) -> Vec<String> {
     let width = width.max(1);
     let mut out = Vec::new();
     for line in lines {
@@ -3255,6 +3258,7 @@ fn help(f: &mut Frame, app: &App, area: Rect, t: &Theme) {
     let right: Vec<(String, &str)> = vec![
         (String::new(), "VIEW"),
         (k(Action::Projects), "manage projects"),
+        (k(Action::Missions), "plan and track missions"),
         (k(Action::Grid), "grid ⇄ focus"),
         (k(Action::Sidebar), "toggle sidebar"),
         (k(Action::MiniSidebar), "mini sidebar"),

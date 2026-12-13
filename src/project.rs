@@ -138,7 +138,7 @@ pub fn command(args: &mut Vec<String>) -> Result<Option<String>, String> {
             plan.files = args.len() == 4;
             plan.check()?;
             eprintln!("Delete project '{}' and stop all its agents? This cannot be undone.", plan.name);
-            eprintln!("Removes saved agents, layouts, cases and clean project worktrees (including ignored files and merged branches).");
+            eprintln!("Removes saved agents, missions, layouts, cases and clean project worktrees (including ignored files and merged branches).");
             eprintln!("Dirty or shared worktrees stay. Folder {}", crate::hooks::printable(&plan.folder.display().to_string()));
             if plan.files {
                 eprintln!("WARNING! Permanently delete the entire folder, including local Git history and uncommitted files.");

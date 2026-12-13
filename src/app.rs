@@ -27,6 +27,7 @@ use crate::theme::{Source as ThemeSource, Theme, ThemeWatcher};
 pub(crate) mod checkout;
 
 pub enum AppEvent {
+    MissionChecked(Box<crate::mission::Checked>),
     SearchReady(std::sync::Weak<()>, Vec<Hit>, usize, bool),
     CheckoutReady(Box<Result<checkout::Outcome, String>>),
     DeleteChecked(Arc<crate::project::delete::Plan>, Result<std::fs::File, String>),
@@ -317,6 +318,7 @@ pub struct Search {
 }
 
 pub enum Modal {
+    Missions(Box<crate::mission::panel::Panel>),
     Preparing(String),
     CheckingDelete(Arc<crate::project::delete::Plan>),
     New(NewForm),
@@ -581,6 +583,7 @@ struct Drag {
 
 pub struct App {
     checkouts: checkout::Queue,
+    pub missions: crate::mission::Board,
     /// A search the typing outran, and when it's due (see `search_changed`).
     pub search_due: Option<Instant>,
     pub resize_pending: bool,
@@ -792,6 +795,7 @@ impl App {
             detach: false,
             switch_project: None,
             checkouts: checkout::Queue::default(),
+            missions: crate::mission::Board::default(),
             delete_self: None,
             dirty: true,
             search_due: None,
@@ -2737,6 +2741,7 @@ impl App {
     fn close_view_modal(&mut self) {
         let close = match &self.modal {
             Some(Modal::Help | Modal::Spend(_) | Modal::Menu(_) | Modal::Search(_) | Modal::Settings(_)) => true,
+            Some(Modal::Missions(p)) => p.browsing(),
             Some(Modal::Review(r)) => r.notes.is_empty() && r.busy.is_none() && matches!(r.mode, crate::review::Mode::Browse),
             _ => false,
         };
@@ -2940,6 +2945,7 @@ impl App {
                     let a = &mut self.agents[i];
                     a.spend = if a.inherited.is_empty() { spend } else { crate::usage::less(&spend, &a.inherited) };
                     let _ = self.check_budgets();
+                    self.drive_missions();
                     self.dirty = true;
                 }
             }
@@ -2963,6 +2969,7 @@ impl App {
                     }
                 }
             }
+            AppEvent::MissionChecked(done) => self.mission_checked(*done),
             AppEvent::CheckoutReady(done) => self.checkout_done(*done),
             AppEvent::Cleaned(done) => self.on_cleaned(done),
             AppEvent::ProjectDeleted(result) => match result {
@@ -2989,6 +2996,7 @@ impl App {
     }
 
     pub fn slow_tick(&mut self) {
+        self.drive_missions();
         // An agent at work is something going on, however long it takes.
         if self.agents.iter().any(|a| a.state == State::Working) {
             self.clock.active(std::time::SystemTime::now());
@@ -3122,6 +3130,7 @@ impl App {
     fn run(&mut self, action: Action, n: usize) {
         match action {
             Action::New => self.open_new(),
+            Action::Missions => self.open_missions(),
             Action::Projects => {
                 let mut items = crate::project::list();
                 items.insert(0, (crate::session::DEFAULT.into(), PathBuf::new()));
@@ -3341,6 +3350,7 @@ impl App {
                         _ => {}
                     }
                 }
+                Modal::Missions(panel) => panel.paste(&s),
                 Modal::DeleteProject { input, .. } => input.insert(s.lines().next().unwrap_or("")),
                 Modal::NewProject { fields, field, .. } => fields[*field].insert(s.lines().next().unwrap_or("")),
                 Modal::Broadcast(t, _) | Modal::Rename(_, t) => t.insert(&s.replace('\n', " ")),
@@ -3676,6 +3686,7 @@ impl App {
                 self.modal_key(press(KeyCode::Enter));
             }
             (DialogHit::Target(to), Some(Modal::Broadcast(_, target))) => *target = to,
+            (DialogHit::Field(i) | DialogHit::Result(i), Some(Modal::Missions(panel))) => panel.select(i),
             (DialogHit::Field(i), Some(Modal::NewProject { field, .. })) => *field = i,
             (DialogHit::Result(i), Some(Modal::Projects { sel, .. })) => {
                 *sel = i;
@@ -3723,6 +3734,10 @@ impl App {
     }
 
     fn modal_key(&mut self, k: KeyEvent) {
+        if matches!(self.modal, Some(Modal::Missions(_))) {
+            self.missions_key(k);
+            return;
+        }
         // Jump to a hit for what's typed now, not for what was typed last scan.
         if k.code == KeyCode::Enter && self.search_due.is_some() && matches!(self.modal, Some(Modal::Search(_))) {
             self.refresh_search();
@@ -3757,7 +3772,7 @@ impl App {
             return;
         }
         match modal {
-            Modal::Preparing(_) | Modal::CheckingDelete(_) => {}
+            Modal::Missions(_) | Modal::Preparing(_) | Modal::CheckingDelete(_) => {}
             Modal::Projects { .. } | Modal::NewProject { .. } | Modal::DeleteProject { .. } if self.dialog_hidden.get() => {}
             Modal::Projects { items, sel } => match k.code {
                 KeyCode::Down | KeyCode::Tab => *sel = (*sel + 1) % (items.len() + 1),
@@ -7819,6 +7834,27 @@ mod tests {
         for a in &app.agents {
             a.shutdown();
         }
+    }
+
+    #[test]
+    fn alt_i_opens_a_mission_form_that_handles_paste_and_small_sizes() {
+        let mut app = test_app();
+        hit(&mut app, KeyCode::Char('i'), KeyModifiers::ALT);
+        assert!(matches!(app.modal, Some(Modal::Missions(_))));
+        app.handle(AppEvent::Paste("Build a dashboard".into()));
+        let draw = |app: &mut App, w: u16, h:u16| {
+            let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w,h)).unwrap();
+            term.draw(|f| crate::ui::draw(f, app)).unwrap();
+            term.backend().buffer().content().iter().map(|cell|cell.symbol()).collect::<String>()
+        };
+        let screen=draw(&mut app,100,30);
+        assert!(screen.contains("Build a dashboard") && screen.contains("enter start planner"));
+        draw(&mut app,35,11);
+        assert!(app.dialog_hidden.get());
+        hit(&mut app,KeyCode::Enter,KeyModifiers::NONE);
+        assert!(app.agents.is_empty() && app.pending_names().is_empty());
+        hit(&mut app,KeyCode::Esc,KeyModifiers::NONE);
+        assert!(app.modal.is_none());
     }
 
     #[test]

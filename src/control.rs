@@ -77,6 +77,7 @@ pub enum Request {
     Events { targets: Vec<String> },
     /// A triage case: a report handed in, or your approval (`case.rs`).
     Case { id: String, op: crate::case::Op },
+    Mission(crate::mission::Op),
     /// Whose pane is the process `pid` in? Another session's server asks,
     /// to tell an agent of this session from you (`ask_elsewhere`).
     Whose { pid: u32 },
@@ -364,7 +365,21 @@ pub fn handle(app: &mut App, mut stream: UnixStream, from: Option<u32>, req: Req
     if matches!(req, Request::Send { .. } | Request::Spawn { .. }) {
         app.clock.active(std::time::SystemTime::now());
     }
-    if matches!(req, Request::Send { .. } | Request::Case { .. }) {
+    if let Request::Mission(op) = &req {
+        if op.read_only() {
+            let r = mission_request(app, op.clone());
+            return reply(&mut stream, &r);
+        }
+        if op.report() {
+            // Bind reports to the actual process, never a claimed TRIX_AGENT_ID.
+            let pane = match pane_of(app, crate::platform::peer_pid(&stream)) {
+                Pane::Agent(name) => app.agents.iter().find(|a| a.name == name).map(|a| a.id),
+                _ => None,
+            };
+            return app.mission_report(stream, pane, op.clone());
+        }
+    }
+    if matches!(req, Request::Send { .. } | Request::Case { .. } | Request::Mission(_)) {
         // The kernel's word for who's asking, or the pane's own if it names
         // one: either way an agent is never taken for you. In none of this
         // session's panes, it may be in another session's agent's.
@@ -405,9 +420,16 @@ pub fn handle(app: &mut App, mut stream: UnixStream, from: Option<u32>, req: Req
         Request::Layout => Reply::ok(serde_json::to_string(&app.open_agents()).unwrap_or_default()),
         Request::Open { name, agents, resume } => crate::layout::open(app, from, &name, agents, resume),
         Request::Whose { pid } => Reply::ok(serde_json::to_string(&pane_of(app, Some(pid))).unwrap_or_default()),
-        Request::Wait { .. } | Request::Events { .. } | Request::Send { .. } | Request::Case { .. } => unreachable!(),
+        Request::Wait { .. } | Request::Events { .. } | Request::Send { .. } | Request::Case { .. } | Request::Mission(_) => unreachable!(),
     };
     reply(&mut stream, &r);
+}
+
+fn mission_request(app: &mut App, op: crate::mission::Op) -> Reply {
+    match app.mission_command(op) {
+        Ok(text) => Reply::ok(format!("{}\n", text.trim_end())),
+        Err(e) => Reply::fail(e),
+    }
 }
 
 /// A send or a case request, from `asker` (`None`: you).
@@ -415,6 +437,8 @@ fn as_asker(app: &mut App, from: Option<u32>, asker: Option<&Asker>, req: Reques
     match req {
         Request::Send { target, text, force } => send(app, from, asker.map(Asker::name), &target, &text, force),
         Request::Case { id, op } => case_request(app, asker, &id, op),
+        Request::Mission(_) if asker.is_some() => Reply::fail("only the user can manage missions"),
+        Request::Mission(op) => mission_request(app, op),
         _ => unreachable!(),
     }
 }
@@ -455,7 +479,7 @@ fn resolve_caller(app: &App, peer: Option<u32>, from: Option<u32>, req: &Request
 /// another session's agent? For a case, and for a send into a case's pane.
 fn needs_everyone(app: &App, req: &Request) -> bool {
     match req {
-        Request::Case { .. } => true,
+        Request::Case { .. } | Request::Mission(_) => true,
         Request::Send { target, .. } => find(app, target).is_ok_and(|i| is_case_pane(app, &app.agents[i])),
         _ => false,
     }
@@ -625,6 +649,7 @@ fn asker_elsewhere(elsewhere: &Elsewhere, req: &Request) -> Result<Option<Asker>
     let what = match req {
         Request::Case { op: crate::case::Op::Submit { .. }, .. } => return Ok(None),
         Request::Case { .. } => "approve, abort or answer a case",
+        Request::Mission(_) => "manage missions",
         _ => "type into a triage case's pane",
     };
     match elsewhere.silent.as_slice() {
@@ -920,6 +945,7 @@ pub(crate) fn hung_up(s: &UnixStream) -> bool {
 /// normally start stay open, so sandboxed agents can still work with others.
 fn outside_the_sandbox(req: &Request) -> Option<&'static str> {
     match req {
+        Request::Mission(op) if !op.report() && !op.read_only() => Some("manage missions"),
         Request::Send { force: true, .. } => Some("send --force (it could answer another agent's permission prompt)"),
         Request::Spawn { kind, .. } if matches!(kind_of(kind), Some(Kind::Shell | Kind::Custom)) => Some("start a shell or a custom command"),
         Request::Spawn { command: Some(c), .. } if !c.trim().is_empty() => Some("start an agent with --args"),
