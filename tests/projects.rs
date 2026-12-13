@@ -605,3 +605,27 @@ fn mission_warns_when_a_worker_has_no_spend_data_and_keeps_stdout_scriptable() {
     assert_eq!(mission(&w, id)["spend_warning"], "No spend data for some agents");
     assert!(w.run(&["-s", "shop", "mission", "show", id]).contains("$0.00/$1.00 (No spend data"));
 }
+
+#[test]
+fn failed_approval_rolls_back_and_can_be_retried_without_restart() {
+    let mut w = disposable("rollback");
+    w.repo("shop");
+    w.start("shop");
+    fake_codex(&w, r#"touch "$HOME/launched""#);
+    fs::write(w.root.join("jobs.toml"), "[[task]]\nid='check'\nprompt='Check'\n").unwrap();
+    let id = w.run(&["-s", "shop", "mission", "start", "Check", "--file", "jobs.toml", "--agent", "codex"]).trim().to_owned();
+    let file = w.root.join(".local/state/trix/missions/projects/shop/board.json");
+    let saved = file.with_extension("saved");
+    fs::rename(&file, &saved).unwrap();
+    fs::create_dir(&file).unwrap();
+    let approve = ["-s", "shop", "mission", "approve", &id];
+    let out = w.command(&approve).output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("couldn't save missions"));
+    assert_eq!(mission(&w, &id)["phase"], "review");
+    assert!(!w.root.join("launched").exists());
+    fs::remove_dir(&file).unwrap();
+    fs::rename(&saved, &file).unwrap();
+    w.run(&approve);
+    until(|| w.root.join("launched").exists());
+}

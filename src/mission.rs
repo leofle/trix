@@ -356,6 +356,8 @@ impl Mission {
 pub struct Board {
     items: Vec<Mission>,
     #[serde(skip)]
+    committed: Vec<Mission>,
+    #[serde(skip)]
     error: Option<String>,
 }
 
@@ -395,11 +397,32 @@ impl Board {
                 t.status = Status::Waiting;
             }
         }
+        board.committed.clone_from(&board.items);
         board
     }
-    fn save(&self) -> Result<(), String> {
+    fn save(&mut self) -> Result<(), String> {
         let bytes = serde_json::to_vec(self).map_err(|e| e.to_string())?;
-        state::write_atomic(&Self::path(), &bytes).map_err(|e| format!("couldn't save missions: {e}"))
+        state::write_atomic(&Self::path(), &bytes).map_err(|e| format!("couldn't save missions: {e}"))?;
+        self.committed.clone_from(&self.items);
+        Ok(())
+    }
+    fn rollback(&mut self) {
+        // Pane assignments and in-flight verifications are runtime state.
+        // Keep them for the same attempt, including a check that just ended.
+        for (saved, live) in self.committed.iter_mut().zip(&self.items) {
+            for (old, current) in saved.all_mut().zip(live.all()) {
+                // A completed checkout is no longer queued. A later tick
+                // can schedule a new attempt once saves work again.
+                if old.status == Status::Queued && current.status != Status::Queued {
+                    old.status = Status::Waiting;
+                }
+                if old.name == current.name {
+                    old.pane = current.pane;
+                    old.checking = current.checking;
+                }
+            }
+        }
+        self.items.clone_from(&self.committed);
     }
     fn get(&self, id: &str) -> Result<&Mission, String> {
         self.items.iter().find(|m| m.id == id).ok_or_else(|| format!("no mission '{id}' here"))
@@ -546,6 +569,10 @@ pub struct Launch {
 }
 
 impl Launch {
+    fn task_mut<'a>(&self, board: &'a mut Board) -> Option<&'a mut Task> {
+        board.get_mut(&self.id).ok()?.task_mut(&self.task)
+    }
+
     pub fn allowed(&self, app: &App, name: &str) -> bool {
         app.missions.get(&self.id).is_ok_and(|m| m.active() && m.task(&self.task).is_some_and(|t| t.status == Status::Queued && t.name == name))
     }
@@ -568,7 +595,7 @@ impl App {
     fn save_missions(&mut self) -> Result<(), String> {
         self.dirty = true;
         if let Err(e) = self.missions.save() {
-            self.missions.error = Some(e.clone());
+            self.missions.rollback();
             self.toast(e.clone(), ToastKind::Bad);
             return Err(e);
         }
@@ -671,29 +698,36 @@ impl App {
 
     pub fn mission_launch(&mut self, launch: Launch, spec: Spawn, result: Result<(), String>) -> bool {
         let allowed = launch.allowed(self, &spec.name) && self.missions.error.is_none();
-        let folder = spec.cwd.clone();
-        let result = if allowed { Some(result.and_then(|()| self.spawn_quiet(spec).map_err(|e| e.to_string()))) } else { None };
-        let Ok(m) = self.missions.get_mut(&launch.id) else { return false };
-        let Some(t) = m.task_mut(&launch.task) else { return false };
-        let started = match result {
-            Some(Ok(id)) => {
-                t.pane = Some(id);
-                t.folder = Some(folder);
-                t.status = Status::Running;
+        let Some(t) = launch.task_mut(&mut self.missions) else { return false };
+        let start = allowed && result.is_ok();
+        if !allowed {
+            t.status = Status::Waiting;
+        } else if let Err(e) = result {
+            t.fail(e.clone());
+            self.toast(e, ToastKind::Bad);
+        } else {
+            t.folder = Some(spec.cwd.clone());
+            t.status = Status::Running;
+        }
+        // Persist the assignment before starting a paid agent.
+        if self.save_missions().is_err() {
+            return false;
+        }
+        if !start {
+            return false;
+        }
+        match self.spawn_quiet(spec) {
+            Ok(id) => {
+                launch.task_mut(&mut self.missions).unwrap().pane = Some(id);
                 true
             }
-            Some(Err(e)) => {
-                t.fail(e.clone());
-                self.toast(e, ToastKind::Bad);
+            Err(e) => {
+                launch.task_mut(&mut self.missions).unwrap().fail(e.to_string());
+                self.toast(e.to_string(), ToastKind::Bad);
+                let _ = self.save_missions();
                 false
             }
-            None => {
-                t.status = Status::Waiting;
-                false
-            }
-        };
-        let _ = self.save_missions();
-        started
+        }
     }
 }
 
@@ -758,10 +792,12 @@ impl App {
                     let planner = m.planner.as_mut().unwrap();
                     planner.status = Status::Done;
                     planner.report = format!("{} tasks proposed", m.tasks.len());
+                    self.save_missions()?;
                     self.toast(format!("Mission {id} · review the plan in {}", self.key(crate::config::Action::Missions)), ToastKind::Good);
                 }
                 Op::Fail(id, key, why) => {
                     self.assigned(&id, &key, pane)?.task_mut(&key).unwrap().fail(message(&why, "reason")?);
+                    self.save_missions()?;
                     self.toast(format!("Mission {id} · {key} failed"), ToastKind::Bad);
                 }
                 Op::Done(id, key, summary) => {
@@ -779,7 +815,6 @@ impl App {
                 }
                 _ => return Err("expected a mission report".into()),
             }
-            self.save_missions()?;
             Ok(None)
         })();
         match result {
@@ -810,11 +845,14 @@ impl App {
             t.commit = Some(result?);
             t.report = summary;
             t.status = Status::Done;
-            if m.done() == m.tasks.len() {
+            let complete = m.done() == m.tasks.len();
+            if complete {
                 m.phase = Phase::Complete;
-                self.toast(format!("Mission {id} complete · review trix/{name}"), ToastKind::Good);
             }
             self.save_missions()?;
+            if complete {
+                self.toast(format!("Mission {id} complete · review trix/{name}"), ToastKind::Good);
+            }
             self.drive_missions();
             Ok(())
         })();
