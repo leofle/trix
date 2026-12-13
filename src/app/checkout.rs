@@ -11,6 +11,7 @@ use std::sync::OnceLock;
 pub(crate) enum Origin {
     Form(Box<NewForm>, PathBuf),
     Cli(UnixStream, Option<String>),
+    Mission(crate::mission::Launch),
 }
 
 struct Job {
@@ -37,10 +38,20 @@ enum Setup {
     TrustedOnly,
 }
 
-fn prepare(dir: &Path, name: &str, path: &OnceLock<PathBuf>, policy: Setup, opts: &crate::config::WorktreeOpts) -> Result<Outcome, String> {
+fn prepare(
+    dir: &Path,
+    name: &str,
+    path: &OnceLock<PathBuf>,
+    policy: Setup,
+    base: Option<&str>,
+    opts: &crate::config::WorktreeOpts,
+) -> Result<Outcome, String> {
     let (root, common) = checkout_of(dir).ok_or("not a git repository")?;
     let dest = worktree_path(&root, &slug(name));
     let _ = path.set(dest.clone());
+    if base.is_some() && (dest.exists() || git(&root, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/trix/{name}")]).is_some()) {
+        return Err("mission checkout already exists, retry with a fresh branch".into());
+    }
     let repo = RepoConfig::at(&root)?;
     if policy == Setup::Ask
         && !dest.exists()
@@ -49,8 +60,13 @@ fn prepare(dir: &Path, name: &str, path: &OnceLock<PathBuf>, policy: Setup, opts
     {
         return Ok(Outcome::Trust(r.clone()));
     }
-    let (path, branch, reused) = make_worktree_in(root, common, &slug(name), None).map_err(|e| e.to_string())?;
-    if reused && let Some(why) = taken_elsewhere(&path, &branch, if policy == Setup::TrustedOnly { "pick another --name" } else { "pick another name" }) {
+    let (path, branch, reused) = make_worktree_in(root, common, &slug(name), base).map_err(|e| e.to_string())?;
+    if base.is_some() && reused {
+        return Err("mission checkout was taken, retry".into());
+    }
+    if reused
+        && let Some(why) = taken_elsewhere(&path, &branch, if policy == Setup::TrustedOnly { "pick another --name" } else { "pick another name" })
+    {
         return Err(why);
     }
     let setup = worktree::prepare(&path, repo.as_ref(), reused, policy == Setup::Skip, opts);
@@ -92,11 +108,19 @@ impl App {
                 }
                 if f.skip_setup { Setup::Skip } else { Setup::Ask }
             }
-            Origin::Cli(..) => Setup::TrustedOnly,
+            Origin::Cli(..) | Origin::Mission(_) => Setup::TrustedOnly,
         };
         let (dir, name, path) = (job.spec.cwd.clone(), job.spec.name.clone(), job.path.clone());
+        let base = match &job.origin {
+            Origin::Mission(launch) if launch.allowed(self, &name) => Some(launch.base.clone()),
+            Origin::Mission(_) => {
+                self.checkout_done(Err("mission paused or cancelled".into()));
+                return;
+            }
+            _ => None,
+        };
         let opts = self.config.worktree.clone();
-        let work = move || prepare(&dir, &name, &path, policy, &opts);
+        let work = move || prepare(&dir, &name, &path, policy, base.as_deref(), &opts);
         // Unit tests use thread-local sessions and port ledgers. Integration
         // tests exercise the actual server and background worker.
         if cfg!(test) {
@@ -143,6 +167,14 @@ impl App {
             warning = setup.warning.take();
         }
         match origin {
+            Origin::Mission(launch) => {
+                if self.mission_launch(launch, spec, result.map(|_| ())) {
+                    release_ports = false;
+                    if let Some(w) = warning {
+                        self.toast(w, ToastKind::Bad);
+                    }
+                }
+            }
             Origin::Cli(mut stream, by) => {
                 let reply = match result {
                     Ok(Outcome::Ready { .. }) => control::start_spawn(self, spec, by, warning),

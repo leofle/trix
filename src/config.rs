@@ -745,6 +745,7 @@ fn toml_error(text: &str, e: &toml::de::Error) -> String {
 pub enum Action {
     New,
     Projects,
+    Missions,
     Jump,
     Next,
     Prev,
@@ -769,9 +770,10 @@ pub enum Action {
 }
 
 impl Action {
-    pub const ALL: [Action; 23] = [
+    pub const ALL: [Action; 24] = [
         Action::New,
         Action::Projects,
+        Action::Missions,
         Action::Jump,
         Action::Next,
         Action::Prev,
@@ -799,6 +801,7 @@ impl Action {
         match self {
             Action::New => "new",
             Action::Projects => "projects",
+            Action::Missions => "missions",
             Action::Jump => "jump",
             Action::Next => "next",
             Action::Prev => "prev",
@@ -827,6 +830,7 @@ impl Action {
         match self {
             Action::New => &["alt+n"],
             Action::Projects => &["alt+p"],
+            Action::Missions => &["alt+i"],
             Action::Jump => &["alt+1..9"],
             Action::Next => &["alt+j", "alt+down"],
             Action::Prev => &["alt+k", "alt+up"],

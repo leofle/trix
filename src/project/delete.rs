@@ -169,7 +169,7 @@ impl Plan {
         }
         let state = worktree::state_dir();
         let data =
-            [state.join("cases/projects").join(name), state::xdg_dir("XDG_CONFIG_HOME", ".config").join("trix/layouts/projects").join(name), trees(name)];
+            [crate::mission::dir(name), state.join("cases/projects").join(name), state::xdg_dir("XDG_CONFIG_HOME", ".config").join("trix/layouts/projects").join(name), trees(name)];
         for path in &data {
             if path.ancestors().take(3).any(Path::is_symlink) {
                 return Err(format!("unexpected symlink at {}", path.display()));

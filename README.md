@@ -7,7 +7,7 @@ A terminal workspace for coding agents. Run Claude Code, Codex, Grok, OpenCode, 
 ![trix demo: starting trix in a project and working with agents side by side](assets/trix.gif)
 
 **Get started:** [Install](#install) · [Quick start](#quick-start) · [Keys](#keys) · [macOS](#macos) · [Supported agents](#supported-agents) · [Codex](#codex)<br>
-**Features:** [Projects](#projects) · [Search](#search) · [Runnable worktrees](#runnable-worktrees) · [Review](#review) · [Clone](#clone) · [Agent control](#agent-control) · [Triage](#triage) · [Layouts](#layouts) · [Restore](#restore) · [Sessions](#sessions) · [Viewers](#viewers) · [Context gauge](#context-gauge) · [Cost and tokens](#cost-and-tokens)<br>
+**Features:** [Projects](#projects) · [Missions](#missions) · [Search](#search) · [Runnable worktrees](#runnable-worktrees) · [Review](#review) · [Clone](#clone) · [Agent control](#agent-control) · [Triage](#triage) · [Layouts](#layouts) · [Restore](#restore) · [Sessions](#sessions) · [Viewers](#viewers) · [Context gauge](#context-gauge) · [Cost and tokens](#cost-and-tokens)<br>
 **Configure:** [Settings](#settings) · [Config](#config) · [Environment variables](#environment-variables) · [Themes](#themes) · [Your instructions](#your-instructions)<br>
 **Reference:** [Security](#security) · [Troubleshooting](#troubleshooting) · [Development](#development) · [License](#license)
 
@@ -258,6 +258,54 @@ To make a manager, start a Claude pane and tell it what it's for. For example:
 
 Inside a pane, these commands act on that pane's session. Elsewhere, add `-s <name>` for a named session.
 
+### Missions
+
+**Press `alt+i` in a Git checkout to give a team a goal.** Enter the goal, use `tab` to change the planner, budget or worker limit, then press `enter`. One agent inspects a fresh worktree and proposes a plan. Read each task with `↑↓` and scroll its details with `pgup` and `pgdn`. Press `a` to jump to the next unread portion. Once every task has been displayed, press `a` and confirm with `enter` to start the workers. As in [Triage](#triage), approval is restricted to the user on a best-effort basis. Trix may not recognise an agent process that leaves its pane and starts a separate session.
+
+You can also run these commands against a running workspace. Add `-s NAME` to target a project. A project uses its registered folder. Elsewhere the form uses the focused pane's folder and the CLI uses your current folder. Each mission starts from the current commit, so commit any changes the team needs first.
+
+```sh
+id=$(trix mission start "Add CSV export to the invoices page" --agent codex --budget 15 --parallel 2)
+trix mission show "$id"
+# Once the planner has submitted a plan and you've reviewed it
+trix mission approve "$id"
+trix mission ls
+trix mission show "$id" --json
+```
+
+**Follow the work.** Press `alt+i` to return to the board, `←→` to switch missions, `n` for a new one and `enter` to visit a selected task's pane. Permission prompts still appear in that pane. Independent tasks can run together. A task with prerequisites waits for all their reports. Its worktree starts at the first prerequisite's commit and its prompt includes the other commit IDs and reports. The agent integrates the other commits on its own branch. Trix checks for a clean worktree and verifies that all prerequisite commits are in its history before accepting completion.
+
+**Review the result.** The final task brings all branches together. `trix mission show ID` lists task branches, commit IDs and reports. Review the final branch before deciding what to push or merge. Trix leaves the original checkout alone. A successful handoff verifies Git history and cleanliness. Read the report to see which tests the agent ran.
+
+| Board | CLI | Effect |
+| --- | --- | --- |
+| `p` | `trix mission pause ID` / `resume ID` | Hold or resume new launches. Active agents keep working. |
+| `b` | `trix mission budget ID USD` | Change the budget. After a budget pause, raise it and resume. |
+| `r` | `trix mission retry ID TASK` | Retry a failed task in a fresh worktree, keeping the previous attempt. |
+| `x` | `trix mission cancel ID` | End scheduling permanently. Existing panes and worktrees stay open for inspection. |
+
+The default budget is $15 and the default parallel limit is two workers per mission. The budget uses [estimated spend](#cost-and-tokens) including planning and earlier attempts. Unreported or unpriced usage can be missing. It stops new launches and cannot cap the provider's bill. Detaching keeps missions running. Restarting the server pauses unfinished execution until you resume it. Mission history belongs to that workspace and deleting a project removes its history.
+
+**Reuse a workflow.** Run `trix mission export ID > workflow.toml` to save just the tasks. Start another mission with `trix mission start "Add PDF export" --file workflow.toml` to skip the planner and go straight to review. A workflow can include 1–24 tasks, up to eight concurrent workers and one final task. Task IDs must be unique, use letters, digits, hyphens or underscores, start with a letter or digit, and be at most 32 characters. The ID `planner` is reserved. Omit `agent` to inherit the mission's choice.
+
+```toml
+[[task]]
+id = "api"
+prompt = "Implement the export endpoint and its tests."
+
+[[task]]
+id = "ui"
+prompt = "Add the export control to the invoices page."
+
+[[task]]
+id = "verify"
+after = ["api", "ui"]
+agent = "codex"
+prompt = "Integrate the endpoint and UI, then run the full test suite."
+```
+
+The planner submits TOML on standard input to `trix mission plan ID`. Workers report through `trix mission done ID TASK "summary and test results"` or `trix mission fail ID TASK "reason"`. Trix includes those instructions in each prompt and accepts reports only from the assigned pane.
+
 ### Triage
 
 `trix triage <PR>` (a number or a URL) starts a **case**: agents, each with one job (two reviewers, a fixer, a gatekeeper), take a pull request from findings to a merge, and trix itself runs the case. No lead agent and no instructions of your own are needed. `trix triage <issue>` works too: see [From an issue](#triage-issues) below.
@@ -434,7 +482,7 @@ on_close = "ask"                  # closing a worktree's last agent offers to re
 idle_after = "8h"                 # when `trix ls` flags a session left alone: like 30m, 8h or 1d (default), or "off"
 ```
 
-- **Keys.** The actions are `new`, `projects`, `jump`, `next`, `prev`, `attention`, `grid`, `sidebar`, `mini_sidebar`, `compact`, `search`, `broadcast`, `review`, `clone`, `rename`, `close`, `menu`, `select`, `detach`, `help`, `settings` and `quit`. Naming an action replaces its keys; the actions you leave out keep theirs.
+- **Keys.** The actions are `new`, `projects`, `missions`, `jump`, `next`, `prev`, `attention`, `grid`, `sidebar`, `mini_sidebar`, `compact`, `search`, `broadcast`, `review`, `clone`, `rename`, `close`, `menu`, `select`, `detach`, `help`, `settings` and `quit`. Naming an action replaces its keys; the actions you leave out keep theirs.
   - A key is `alt`, `ctrl` and/or `shift` plus a letter, a symbol, a named key (`up`, `pgdn`, `enter`, `space`, `plus`…) or `f1`–`f12`. It needs `alt` or `ctrl`, so it can't swallow what you type into agents; only an F-key may stand alone. `super`/`cmd` is refused, because terminals don't pass it on.
   - A key you bind is yours: an action that has it only by default goes without it (with `new = "alt+l"`, clone has no key), so a default trix adds later never breaks your file. Two of your own bindings on one key are an error, and so is a key in jump's range.
   - The footer, the help (`alt+?`) and the other hints show the keys you chose.
@@ -570,9 +618,9 @@ The same logs the [context gauge](#context-gauge) reads have every turn's tokens
 
 Press **`alt+p`** and choose **New project** or press `n`. Give it a name, then use `tab` to choose an existing folder or enter a path to create. Leave Folder blank to use the suggested path. From another project, the suggestion puts the new folder beside it. Press `enter` to create and open the project, then `alt+n` to add agents.
 
-Use `alt+p` again to switch projects or return to `default`. The previous project's agents keep running. The top bar shows which workspace you're in. Each project has its own agent names and numbers, search, broadcasts, layouts, triage cases and saved workspace.
+Use `alt+p` again to switch projects or return to `default`. The previous project's agents keep running. The top bar shows which workspace you're in. Each project has its own agent names and numbers, search, broadcasts, layouts, missions, triage cases and saved workspace.
 
-To delete a project, press **`alt+p`**, highlight it, then press **`d`** or **`Delete`**. Read the warning, type the project name and press `enter`. Press `esc` to cancel. Deletion stops all of its agents and removes the saved workspace, layouts and triage cases. Deleting the active project returns you to `default`. The default workspace can't be deleted.
+To delete a project, press **`alt+p`**, highlight it, then press **`d`** or **`Delete`**. Read the warning, type the project name and press `enter`. Press `esc` to cancel. Deletion stops all of its agents and removes the saved workspace, missions, layouts and triage cases. Deleting the active project returns you to `default`. The default workspace can't be deleted.
 
 **The project folder stays by default.** Trix removes clean worktrees the project created, including their ignored files and merged branches. It preserves unmerged branches, borrowed worktrees and worktrees with changes or other users. Check any worktrees left behind with `trix worktrees`.
 
@@ -647,6 +695,7 @@ The sidebar size you pick with `alt+m`, and what `alt+c` chose, are kept separat
 | key | action |
 | --- | --- |
 | `alt+p` | open or create a [project](#projects) |
+| `alt+i` | create and track [missions](#missions) |
 | `alt+n` | new agent (kind, folder, first prompt, worktree). The kind row has claude · codex · shell · custom command, then *more ▸*, which opens in place as `→` reaches it: grok · opencode · cursor · copilot · muse · gemini · antigravity · amp (the row scrolls to the ones that don't fit). A kind picked from *more* shows in its place. `c` `x` `g` `o` `u` `p` `m` `i` `a` `e` `s` pick claude, codex, grok, opencode, cursor, copilot, muse, gemini, antigravity, amp, shell, under *more* or not. `[new] kinds` sets the row (see [Config](#config)). The Folder field lists folders under it: the ones that complete the path you type (`tab` completes, as a shell does), and ones proposed before you type, which a word narrows: where agents are open, where you started some before, and the git repositories beside this one. `↑↓` pick, `enter` or a click takes one |
 | `alt+1…9` / `alt+j` `alt+k` | jump / next / previous |
 | `alt+a` | next agent that needs you |

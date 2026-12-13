@@ -16,6 +16,7 @@ mod install;
 mod instructions;
 mod layout;
 mod ledger;
+mod mission;
 mod modes;
 #[cfg(target_os = "macos")]
 mod notifier;
@@ -72,6 +73,7 @@ usage:
                             starting), one per line; exits 0 if any, 1 if none,
                             2 if a session didn't answer. Check for 1 before a
                             `trix kill`. A pane leaves itself out
+  trix mission start \"goal\" plan and run a team of agents (trix mission --help)
   trix triage <PR|issue>    a case: two reviewers, a fixer, a gatekeeper take the PR
                             from findings to a merge you approve; an issue's PR, or
                             a builder makes one (trix case --help)
@@ -559,6 +561,7 @@ fn main() -> anyhow::Result<()> {
         }
         Some("worktrees") => std::process::exit(worktrees::run(&args[1..])),
         Some("spend") => std::process::exit(ledger::run(&args[1..])),
+        Some("mission") => std::process::exit(mission::run(&args[1..])),
         Some("triage") => std::process::exit(case::triage(&args[1..])),
         Some("case") => std::process::exit(case::run(&args[1..])),
         Some("forget") => {
@@ -950,6 +953,7 @@ fn server() -> anyhow::Result<()> {
     let mut app = App::new(tx.clone(), socket.clone(), integrations.clone(), exe, out.clone());
     app.term_focused = false;
     app.holders = true;
+    app.missions = mission::Board::load();
     // Agents the last server left running (it crashed, or was killed).
     let back = app.reattach();
     if back > 0 {
