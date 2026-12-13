@@ -260,7 +260,7 @@ Inside a pane, these commands act on that pane's session. Elsewhere, add `-s <na
 
 ### Missions
 
-**Press `alt+i` in a Git checkout to give a team a goal.** Enter the goal, use `tab` to change the planner, budget or worker limit, then press `enter`. One agent inspects a fresh worktree and proposes a plan. Read each task with `↑↓` and scroll its details with `pgup` and `pgdn`. Press `a` and confirm with `enter` to start the workers. Only you can approve the plan.
+**Press `alt+i` in a Git checkout to give a team a goal.** Enter the goal, use `tab` to change the planner, budget or worker limit, then press `enter`. One agent inspects a fresh worktree and proposes a plan. Read each task with `↑↓` and scroll its details with `pgup` and `pgdn`. Press `a` to jump to the next unread portion. Once every task has been displayed, press `a` and confirm with `enter` to start the workers. As in [Triage](#triage), approval is restricted to the user on a best-effort basis. Trix may not recognise an agent process that leaves its pane and starts a separate session.
 
 You can also run these commands against a running workspace. Add `-s NAME` to target a project. A project uses its registered folder. Elsewhere the form uses the focused pane's folder and the CLI uses your current folder. Each mission starts from the current commit, so commit any changes the team needs first.
 

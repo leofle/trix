@@ -821,6 +821,49 @@ prompt="Build B"
         board
     }
 
+    fn test_app() -> App {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(tx, "/nonexistent.sock".into(), Default::default(), "/bin/true".into(), session::Out::default());
+        app.pending_restore = None;
+        app.missions = board();
+        app
+    }
+
+    #[test]
+    fn approval_waits_for_every_line_of_every_task_to_be_drawn() {
+        use crossterm::event::KeyCode as K;
+        let mut app = test_app();
+        app.missions.items[0].tasks[0].step.prompt = "Implement export. ".repeat(205) + "FINAL_INSTRUCTION";
+        app.open_missions();
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+        let mut draw = |app: &mut App| {
+            term.draw(|f| crate::ui::draw(f, app)).unwrap();
+            term.backend().buffer().content().iter().map(|cell| cell.symbol()).collect::<String>()
+        };
+        let first = draw(&mut app);
+        assert!(first.contains("lines 1-") && first.contains("more ↓") && !first.contains("FINAL_INSTRUCTION"), "{first}");
+        app.missions_key(K::PageDown.into());
+        app.missions_key(K::PageDown.into());
+        draw(&mut app);
+        app.missions_key(K::Char('a').into());
+        let next = draw(&mut app);
+        assert!(!next.contains("enter confirm"));
+        app.missions_key(K::PageDown.into());
+        let last = draw(&mut app);
+        assert!(last.contains("FINAL_INSTRUCTION"), "{last}");
+        for prompt in ["Build A", "Build B"] {
+            app.missions_key(K::Char('a').into());
+            let page = draw(&mut app);
+            assert!(page.contains(prompt) && !page.contains("enter confirm"));
+        }
+        app.missions_key(K::Up.into());
+        app.missions_key(K::Up.into());
+        draw(&mut app);
+        app.missions_key(K::Char('a').into());
+        let confirm = draw(&mut app);
+        assert!(confirm.contains("enter confirm") && confirm.contains("more ↓"), "{confirm}");
+    }
+
     #[test]
     fn plans_require_one_result_and_a_valid_dependency_graph() {
         for plan in [

@@ -10,7 +10,47 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Clear, Paragraph, Wrap},
 };
+use std::cell::{Cell, RefCell};
 use unicode_width::UnicodeWidthStr;
+
+#[derive(Default)]
+struct Review {
+    mission: String,
+    width: usize,
+    // Only count a contiguous prefix of lines actually drawn, never a keypress.
+    seen: Vec<usize>,
+}
+
+impl Review {
+    fn unread(&self, m: &Mission) -> Option<(usize, usize)> {
+        (0..m.tasks.len()).find_map(|i| {
+            let end = if self.mission == m.id { self.seen.get(i).copied().unwrap_or(0) } else { 0 };
+            (end != usize::MAX).then_some((i + usize::from(m.planner.is_some()), end))
+        })
+    }
+}
+
+fn wrap_words(text: &str, width: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for word in text.split_whitespace() {
+        if !line.is_empty() && line.width() + 1 + word.width() > width {
+            lines.push(std::mem::take(&mut line));
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        if word.width() > width {
+            let mut parts = crate::ui::wrapped(&[word.to_owned()], width);
+            line = parts.pop().unwrap();
+            lines.extend(parts);
+        } else {
+            line.push_str(word);
+        }
+    }
+    lines.push(line);
+    lines
+}
 
 enum Mode {
     Board,
@@ -22,7 +62,9 @@ enum Mode {
 pub struct Panel {
     current: usize,
     selected: usize,
-    offset: u16,
+    offset: Cell<usize>,
+    page: Cell<usize>,
+    review: RefCell<Review>,
     mode: Mode,
     fields: [TextInput; 4],
     field: usize,
@@ -45,7 +87,7 @@ impl Panel {
         match self.mode {
             Mode::Board => {
                 self.selected = index;
-                self.offset = 0;
+                self.offset.set(0);
             }
             Mode::New => self.field = index.min(3),
             _ => {}
@@ -78,7 +120,9 @@ impl App {
         let panel = Panel {
             current: self.missions.items.len().saturating_sub(1),
             selected: 0,
-            offset: 0,
+            offset: Cell::new(0),
+            page: Cell::new(1),
+            review: RefCell::default(),
             mode: if self.missions.items.is_empty() { Mode::New } else { Mode::Board },
             fields: [TextInput::default(), TextInput::new(&agent), TextInput::new("15"), TextInput::new("2")],
             field: 0,
@@ -148,15 +192,24 @@ impl App {
                     }
                     K::Up => p.select(p.selected.saturating_sub(1)),
                     K::Down => p.select((p.selected + 1).min(count.saturating_sub(1))),
-                    K::PageUp => p.offset = p.offset.saturating_sub(2),
-                    K::PageDown => p.offset = p.offset.saturating_add(2),
+                    K::PageUp => p.offset.set(p.offset.get().saturating_sub(p.page.get())),
+                    K::PageDown => p.offset.set(p.offset.get().saturating_add(p.page.get())),
                     K::Char('n') => {
                         p.mode = Mode::New;
                         p.fields[0] = TextInput::default();
                         p.field = 0;
                         self.dialog_hidden.set(true);
                     }
-                    K::Char('a') if m.phase == Phase::Review => confirm = Some(Op::Approve(id)),
+                    K::Char('a') if m.phase == Phase::Review => {
+                        let unread = p.review.borrow().unread(m);
+                        if let Some((index, start)) = unread {
+                            p.select(index);
+                            p.offset.set(start);
+                            p.error = Some("Review all tasks first · pgdn for more".into());
+                        } else {
+                            confirm = Some(Op::Approve(id));
+                        }
+                    }
                     K::Char('p') if !m.over() && m.phase != Phase::Review => cmd = Some(if m.paused { Op::Resume(id) } else { Op::Pause(id) }),
                     K::Char('b') if !m.over() => p.mode = Mode::Budget(TextInput::new(&m.budget.to_string())),
                     K::Char('x') if !m.over() => confirm = Some(Op::Cancel(id)),
@@ -186,7 +239,7 @@ impl App {
                     if new {
                         p.current = self.missions.items.len() - 1;
                         p.selected = 0;
-                        p.offset = 0;
+                        p.offset.set(0);
                     }
                     p.mode = Mode::Board;
                 }
@@ -224,7 +277,7 @@ fn hints(f: &mut Frame, area: Rect, items: &[(K, &str)], t: &Theme, hits: &mut V
 
 pub fn draw(f: &mut Frame, app: &App, p: &Panel, area: Rect, t: &Theme, hits: &mut Vec<(Rect, DialogHit)>) {
     let new = matches!(p.mode, Mode::New);
-    let height = if new { 14 } else { (app.missions.items[p.current].all().count() as u16 + 13).clamp(16, 26) };
+    let height = if new { 14 } else { area.height };
     let r = centered(area, 96, height);
     f.render_widget(Clear, r);
     let block = modal_block(if new { "New mission" } else { "Missions" }, t);
@@ -294,7 +347,7 @@ pub fn draw(f: &mut Frame, app: &App, p: &Panel, area: Rect, t: &Theme, hits: &m
         {
             f.render_widget(Paragraph::new(styled(trunc(&format!("Final branch   trix/{}", task.name), w), t.green)), line(3));
         }
-        let rows = (inner.height - 10) as usize;
+        let rows = m.all().count().min(((inner.height - 8) / 2) as usize);
         let top = (p.selected + 1).saturating_sub(rows);
         let selected = p.selected;
         for (i, task) in m.all().enumerate().skip(top).take(rows) {
@@ -335,11 +388,31 @@ pub fn draw(f: &mut Frame, app: &App, p: &Panel, area: Rect, t: &Theme, hits: &m
             if !task.name.is_empty() {
                 info.push_str(&format!("  ·  trix/{}", task.name));
             }
-            let detail = Rect { height: 3, ..line(inner.height - 6) };
-            let lines = crate::ui::wrapped(&[info], w);
-            let max = lines.len().saturating_sub(3) as u16;
-            let paragraph = Paragraph::new(lines.join("\n"));
-            f.render_widget(paragraph.scroll((p.offset.min(max), 0)), detail);
+            let y = 4 + rows as u16;
+            let detail = Rect { height: inner.height - y - 3, ..line(y + 1) };
+            let lines = wrap_words(&info, w);
+            let page = detail.height as usize;
+            let start = p.offset.get().min(lines.len().saturating_sub(page));
+            let end = lines.len().min(start + page);
+            p.offset.set(start);
+            p.page.set(page);
+            let more = if end < lines.len() { " · more ↓" } else { "" };
+            let pos = format!("Task {}/{} · lines {}-{end} of {}{more}", selected + 1, m.all().count(), start + 1, lines.len());
+            f.render_widget(Paragraph::new(styled(pos, t.accent)), line(y));
+            f.render_widget(Paragraph::new(lines[start..end].join("\n")), detail);
+            if m.phase == Phase::Review && task.step.id != PLANNER {
+                let mut review = p.review.borrow_mut();
+                if review.mission != m.id {
+                    *review = Review { mission: m.id.clone(), width: w, seen: vec![0; m.tasks.len()] };
+                } else if review.width != w {
+                    review.width = w;
+                    review.seen.iter_mut().filter(|s| **s != usize::MAX).for_each(|s| *s = 0);
+                }
+                let seen = &mut review.seen[selected - usize::from(m.planner.is_some())];
+                if start <= *seen {
+                    *seen = if end == lines.len() { usize::MAX } else { (*seen).max(end) };
+                }
+            }
         }
         match &p.mode {
             Mode::Board => {
