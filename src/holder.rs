@@ -863,7 +863,7 @@ impl Held {
             drain_on_exit: true,
             env: spec.env.clone(),
         };
-        let pty = tty::new(&opts, crate::agent::window_size((cols, rows)), u64::from(spec.id))?;
+        let pty = crate::agent::open_pty(&opts, crate::agent::window_size((cols, rows)), u64::from(spec.id))?;
         let pid = pty.child().id();
         let master = pty.file().try_clone();
         // The PTY stays open for as long as the holder runs. Dropping it
