@@ -20,24 +20,31 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --locked
-      - name: Trace macOS pseudo-terminal allocation
+      - name: Compare plain and fixed terminal launches at fresh 16-slot boundaries
         if: runner.os == 'macOS'
         run: |
-          uname -a
-          sysctl kern.tty.ptmx_max
-          ls /dev | grep -Ec '^ttys[0-9]{3}$' || true
           ulimit -n 4096
-          cc -O2 .github/pty-probe.c -o "$RUNNER_TEMP/ptys"
-          "$RUNNER_TEMP/ptys" "$(sysctl -n kern.tty.ptmx_max)"
-      - name: Probe kernel logs
-        if: always() && runner.os == 'macOS'
-        run: |
-          sudo -n /sbin/dmesg | grep ptmx_get_ioctl || true
-          sudo -n /usr/bin/log show --info --debug --last 5m --predicate 'process == "kernel" AND eventMessage CONTAINS "ptmx_get_ioctl"' || true
+          sysctl kern.tty.ptmx_max
+          cp src/agent.rs "$RUNNER_TEMP/original.rs"
+          trap 'cp "$RUNNER_TEMP/original.rs" src/agent.rs' EXIT
+          sed -i '' '/Some(libc::ENXIO | EREDRIVEOPEN)/s/=> open(),/=> { PROBE_RETRIES.fetch_add(1, Ordering::Relaxed); open() },/' src/agent.rs
+          cat .github/pty-probe.rs >> src/agent.rs
+          cargo test --locked --bin trix -- --exact agent::macos_pty_timing_probe --nocapture
       - run: cargo test --locked
-      - name: Test kernel logs
-        if: always() && runner.os == 'macOS'
+      - name: Run the uninstrumented unit suite 20 times with normal parallelism
+        if: runner.os == 'macOS' && !cancelled()
         run: |
-          sudo -n /sbin/dmesg | grep ptmx_get_ioctl || true
-          sudo -n /usr/bin/log show --info --debug --last 5m --predicate 'process == "kernel" AND eventMessage CONTAINS "ptmx_get_ioctl"' || true
+          failures=0
+          for i in {1..20}; do
+            if cargo test --locked --bin trix > "$RUNNER_TEMP/units-$i.log" 2>&1; then
+              echo "Unit run $i passed"
+            else
+              echo "Unit run $i FAILED"
+              failures=$((failures + 1))
+              tail -40 "$RUNNER_TEMP/units-$i.log"
+            fi
+            grep 'test result:' "$RUNNER_TEMP/units-$i.log" || true
+          done
+          echo "Unit runs=20 failures=$failures"
+          test "$failures" = 0
       - run: cargo clippy --all-targets --locked -- -D warnings
