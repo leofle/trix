@@ -921,7 +921,7 @@ impl Planned {
                     drain_on_exit: true,
                     env,
                 };
-                let pty = tty::new(&opts, window_size(size), id as u64)?;
+                let pty = anyhow::Context::context(tty::new(&opts, window_size(size), id as u64), "tty::new")?;
                 let pid = pty.child().id();
                 let master = pty.file().try_clone()?;
                 let listener = Listener { id, tx, muted: Arc::new(AtomicBool::new(false)) };
