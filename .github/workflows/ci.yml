@@ -25,10 +25,19 @@ jobs:
         run: |
           uname -a
           sysctl kern.tty.ptmx_max
-          ls /dev | grep -Ec '^ttys[0-9]+$' || true
+          ls /dev | grep -Ec '^ttys[0-9]{3}$' || true
           ulimit -n 4096
           cc -O2 .github/pty-probe.c -o "$RUNNER_TEMP/ptys"
-          "$RUNNER_TEMP/ptys"
-          /usr/bin/log show --last 2m --predicate 'eventMessage CONTAINS "ptmx_get_ioctl failed"' | tail -15 || true
+          "$RUNNER_TEMP/ptys" "$(sysctl -n kern.tty.ptmx_max)"
+      - name: Probe kernel logs
+        if: always() && runner.os == 'macOS'
+        run: |
+          sudo -n /sbin/dmesg | grep ptmx_get_ioctl || true
+          sudo -n /usr/bin/log show --info --debug --last 5m --predicate 'process == "kernel" AND eventMessage CONTAINS "ptmx_get_ioctl"' || true
       - run: cargo test --locked
+      - name: Test kernel logs
+        if: always() && runner.os == 'macOS'
+        run: |
+          sudo -n /sbin/dmesg | grep ptmx_get_ioctl || true
+          sudo -n /usr/bin/log show --info --debug --last 5m --predicate 'process == "kernel" AND eventMessage CONTAINS "ptmx_get_ioctl"' || true
       - run: cargo clippy --all-targets --locked -- -D warnings
