@@ -577,16 +577,20 @@ mod tests {
         std::fs::write(dir.join("README"), "hi\n").unwrap();
         git(&dir, &["add", "."]);
         git(&dir, &["commit", "-q", "-m", "init"]);
-        let (tree, _, _) = app::make_worktree(&dir, "w").unwrap();
-        std::fs::write(tree.join("work.txt"), "not merged yet\n").unwrap();
-        git(&tree, &["add", "."]);
-        git(&tree, &["commit", "-q", "-m", "work"]);
-        // What the review's X or `trix worktrees rm --keep-branch` leaves.
-        let remove = |tree: &Path| {
+        // Prepare both cases before opening any agent. Its background lock
+        // could otherwise land between the unlock and the removal.
+        let cleaned = |name: &str| {
+            let (tree, _, _) = app::make_worktree(&dir, name).unwrap();
+            std::fs::write(tree.join("work.txt"), "not merged yet\n").unwrap();
+            git(&tree, &["add", "."]);
+            git(&tree, &["commit", "-q", "-m", "work"]);
             git(&dir, &["worktree", "unlock", &tree.display().to_string()]);
             git(&dir, &["worktree", "remove", &tree.display().to_string()]);
+            tree
         };
-        remove(&tree);
+        let tree = cleaned("w");
+        let merged = cleaned("merged");
+        git(&dir, &["branch", "-q", "-D", "trix/merged"]);
         assert_eq!(gone_worktree(&tree.join("src")), Some((dir.clone(), "w".into())), "a folder in it too");
         assert_eq!(gone_worktree(&dir.join("elsewhere")), None, "only trix's worktrees");
 
@@ -604,16 +608,18 @@ mod tests {
         app.agents.clear();
 
         // Merged, and its branch gone with it: a new one from main.
-        remove(&tree);
-        git(&dir, &["branch", "-q", "-D", "trix/w"]);
+        job.name = "merged".into();
+        job.cwd = merged.display().to_string();
         let r = open(&mut app, None, "work", vec![job.clone()], false);
         assert_eq!(r.code, 0, "{} {}", r.out, r.err);
-        assert!(tree.join("README").exists() && !tree.join("work.txt").exists());
+        assert!(r.out.contains("worktree made again on trix/merged"), "{}", r.out);
+        assert_eq!(app.agents[0].cwd, merged);
+        assert!(merged.join("README").exists() && !merged.join("work.txt").exists());
 
         // There, but a folder in it isn't: nothing to make.
         app.agents[0].shutdown();
         app.agents.clear();
-        job.cwd = tree.join("missing").display().to_string();
+        job.cwd = merged.join("missing").display().to_string();
         let r = open(&mut app, None, "work", vec![job], false);
         assert!(r.out.contains("folder not found") && !r.out.contains("made again"), "{}", r.out);
         let _ = std::fs::remove_dir_all(&dir);
