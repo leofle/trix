@@ -61,6 +61,8 @@ usage:
                             register a project, creating DIR if needed (default ./NAME)
   trix project open NAME [AGENT…]
                             open its workspace and optionally start agents there
+  trix project delete NAME [--files]
+                            confirm deletion (keep the project folder unless --files)
   trix project ls           list project folders
   trix attach               attach to the running workspace, never start one
   trix view                 watch the running workspace read-only (q leaves)
@@ -977,6 +979,7 @@ fn server() -> anyhow::Result<()> {
                 dispatch(ev, &mut app, &mut terminal, &out, &mut killed);
                 // Coalesce bursts, but never starve the renderer.
                 for _ in 0..2048 {
+                    if app.delete_self.is_some() { break; }
                     match rx.try_recv() {
                         Ok(ev) => dispatch(ev, &mut app, &mut terminal, &out, &mut killed),
                         Err(_) => break,
@@ -986,6 +989,7 @@ fn server() -> anyhow::Result<()> {
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
+        if app.delete_self.is_some() { break; }
         if !killed.is_empty() {
             out.bye_all("[trix stopped by `trix kill`]");
             break;
@@ -1045,9 +1049,35 @@ fn server() -> anyhow::Result<()> {
     let _ = std::fs::remove_file(&control);
     let _ = std::fs::remove_file(&socket);
     integrations.remove();
+    // Keep the server lock through cleanup. Never persist after deletion.
+    let deletion = app.delete_self.take().map(|(plan, _guard)| plan.finish());
     // Free the session for a new server, then let `trix kill` return.
     drop(lock);
     drop(killed);
+    if let Some(result) = deletion {
+        let (message, warn) = match result {
+            Ok(report) => (report.message, report.kept),
+            Err(e) => (format!("Project deletion failed: {}", hooks::printable(&e)), true),
+        };
+        // Give the controller time to read what stayed before switching.
+        // The old session is already stopped and its lock has been released.
+        if warn && out.controlled() {
+            let _ = terminal.draw(|f| {
+                let text = format!("Press Enter to return to the default workspace.\n\n{message}");
+                f.render_widget(ratatui::widgets::Paragraph::new(text).wrap(ratatui::widgets::Wrap { trim: false }), f.area());
+            });
+            let until = Instant::now() + Duration::from_secs(30);
+            while Instant::now() < until {
+                match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                    Ok(AppEvent::Key(k)) if k.code == crossterm::event::KeyCode::Enter && k.kind == crossterm::event::KeyEventKind::Press => break,
+                    Ok(AppEvent::Session(SessionEvent::Detached(_))) | Err(_) => break,
+                    _ => {}
+                }
+            }
+        }
+        out.switch(session::DEFAULT);
+        out.bye_all(&message);
+    }
     Ok(())
 }
 

@@ -1691,7 +1691,7 @@ fn empty_state(f: &mut Frame, app: &mut App, area: Rect, t: &Theme) {
     center(f, y0 + 4, TLine::from(Span::styled(concat!("v", env!("CARGO_PKG_VERSION")), Style::new().fg(t.muted))));
     let rows = [
         ("enter".to_string(), "spawn your first agent"),
-        (app.key(Action::Projects), "open or create a project"),
+        (app.key(Action::Projects), "manage projects"),
         (app.key(Action::Attention), "jump to who needs you"),
         (app.key(Action::Help), "every shortcut"),
         (app.key(Action::Settings), "theme, sounds, notifications"),
@@ -1916,7 +1916,65 @@ fn modal(f: &mut Frame, app: &App, area: Rect, t: &Theme, hits: &mut Vec<(Rect, 
                 hits.push((row, DialogHit::Result(i)));
             }
             if let Some(row) = rows.foot() {
-                f.render_widget(Paragraph::new(" ↑↓ select    enter open    n new project    esc close").style(Style::new().fg(t.dim)), row);
+                let delete = *sel > 0 && *sel < items.len();
+                let keys = " ↑↓ select   enter open   n new   esc close   ";
+                let mut spans = vec![Span::styled(keys, Style::new().fg(t.dim))];
+                if delete {
+                    spans.push(Span::styled("d delete", Style::new().fg(t.red)));
+                    hits.push((Rect { x: row.x + keys.width() as u16, width: 8, ..row }, DialogHit::Key(crossterm::event::KeyCode::Delete)));
+                }
+                f.render_widget(Paragraph::new(TLine::from(spans)), row);
+            }
+        }
+        Modal::DeleteProject { plan, input } => {
+            use crossterm::event::KeyCode;
+            let width = area.width.saturating_sub(2).min(76);
+            let path = crate::hooks::printable(&plan.folder.display().to_string());
+            let lines = wrapped(&[path], width.saturating_sub(4) as usize);
+            let r = centered(area, width, lines.len() as u16 + 12);
+            f.render_widget(Clear, r);
+            let title = format!("Delete project {}?", plan.name);
+            let block = modal_block(&title, t);
+            let rows = Rows::new(block.inner(r), 1, true);
+            f.render_widget(block, r);
+            if rows.area.width < 66 || (rows.body() as usize) < lines.len() + 9 {
+                app.dialog_hidden.set(true);
+                f.render_widget(Paragraph::new("Enlarge the window to review deletion. Esc cancels.").wrap(ratatui::widgets::Wrap { trim: true }), rows.area);
+                return;
+            }
+            let danger = Style::new().fg(t.red).add_modifier(Modifier::BOLD);
+            let row = |n| rows.at(n).unwrap();
+            f.render_widget(Paragraph::new("All agents will stop. Unsaved work will be lost.").style(danger), row(0));
+            f.render_widget(Paragraph::new("Deletes saved agents, layouts, cases and clean project worktrees,"), row(1));
+            f.render_widget(Paragraph::new("including ignored files and merged branches. Dirty or shared"), row(2));
+            f.render_widget(Paragraph::new("worktrees stay. This cannot be undone."), row(3));
+            let y = lines.len() as u16 + 5;
+            for (i, line) in lines.into_iter().enumerate() {
+                f.render_widget(Paragraph::new(line).style(Style::new().fg(t.fg_bright)), row(5 + i as u16));
+            }
+            let (label, style) = if plan.files {
+                ("[x] Delete this folder, ALL files and local Git history", danger)
+            } else {
+                ("[ ] Delete this folder and its files  (currently kept)", Style::new().fg(t.accent))
+            };
+            f.render_widget(Paragraph::new(label).style(style), row(y));
+            hits.push((row(y), DialogHit::Key(KeyCode::Tab)));
+            let confirmation = plan.confirmation();
+            f.render_widget(Paragraph::new(format!("Type “{confirmation}” to confirm")), row(y + 2));
+            let (spans, cursor) = input_spans(input, true, "", t, rows.area.width as usize);
+            f.render_widget(Paragraph::new(TLine::from(spans)), row(y + 3));
+            if let Some(x) = cursor {
+                f.set_cursor_position((rows.area.x + x, row(y + 3).y));
+            }
+            if let Some(foot) = rows.foot() {
+                let mut x = foot.x;
+                for (label, key) in [("tab toggle files    ", KeyCode::Tab), ("esc cancel    ", KeyCode::Esc), ("enter delete", KeyCode::Enter)] {
+                    let rect = Rect { x, width: label.width() as u16, ..foot };
+                    let style = if key == KeyCode::Enter && input.text == confirmation { danger } else { Style::new().fg(t.dim) };
+                    f.render_widget(Paragraph::new(label).style(style), rect);
+                    hits.push((rect, DialogHit::Key(key)));
+                    x += rect.width;
+                }
             }
         }
         Modal::NewProject { base, fields, field } => {
@@ -3177,7 +3235,7 @@ fn help(f: &mut Frame, app: &App, area: Rect, t: &Theme) {
     ];
     let right: Vec<(String, &str)> = vec![
         (String::new(), "VIEW"),
-        (k(Action::Projects), "open or create project"),
+        (k(Action::Projects), "manage projects"),
         (k(Action::Grid), "grid ⇄ focus"),
         (k(Action::Sidebar), "toggle sidebar"),
         (k(Action::MiniSidebar), "mini sidebar"),
@@ -5243,6 +5301,37 @@ mod tests {
         press(&mut app, KeyCode::Esc);
         assert!(app.modal.is_none() && app.switch_project.is_none());
         assert_eq!(app.agents.len(), 2);
+        for a in &app.agents { a.shutdown(); }
+    }
+
+    #[test]
+    fn project_deletion_warns_and_resets_confirmation_when_files_change() {
+        let mut app = clickable_app();
+        let state = crate::worktree::state_dir();
+        let registry = state.join("projects");
+        std::fs::create_dir_all(&registry).unwrap();
+        let link = registry.join("sample");
+        std::os::unix::fs::symlink(state.join("folder"), &link).unwrap();
+        app.handle(AppEvent::Key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::ALT)));
+        press(&mut app, KeyCode::Delete);
+        assert!(matches!(app.modal, Some(Modal::Projects { sel: 0, .. })));
+        press(&mut app, KeyCode::Down);
+        click_on(&mut app, "d delete");
+        let shown = buf_text(&frame(&mut app));
+        assert!(shown.contains("All agents will stop") && shown.contains("worktrees") && shown.contains("currently kept"), "{shown}");
+        press(&mut app, KeyCode::Enter);
+        app.handle(AppEvent::Paste("sample".into()));
+        click_on(&mut app, "[ ] Delete this folder");
+        assert!(matches!(&app.modal, Some(Modal::DeleteProject { plan, input }) if plan.files && input.text.is_empty()));
+        assert!(buf_text(&frame(&mut app)).contains("delete sample"));
+        app.handle(AppEvent::Paste("delete sample".into()));
+        let mut small = ratatui::Terminal::new(ratatui::backend::TestBackend::new(42, 10)).unwrap();
+        small.draw(|f| draw(f, &mut app)).unwrap();
+        app.handle(AppEvent::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
+        assert!(matches!(app.modal, Some(Modal::DeleteProject { .. })));
+        click_on(&mut app, "esc cancel");
+        assert!(app.modal.is_none() && link.is_symlink());
+        std::fs::remove_file(link).unwrap();
         for a in &app.agents { a.shutdown(); }
     }
 

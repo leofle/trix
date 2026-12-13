@@ -504,6 +504,8 @@ impl Out {
         if let Some((_, p)) = self.link().client.take() {
             p.send(SWITCH, name.as_bytes());
             p.close();
+            // Deleting the active project exits the server immediately.
+            p.wait_done(Instant::now() + Duration::from_secs(1));
         }
     }
 
@@ -701,7 +703,7 @@ pub fn lock() -> io::Result<Option<File>> {
 
 /// Take the lock at `path`, for as long as the file returned is kept.
 /// `None` while another has it.
-fn lock_at(path: &Path) -> io::Result<Option<File>> {
+pub(crate) fn lock_at(path: &Path) -> io::Result<Option<File>> {
     let f = OpenOptions::new().create(true).truncate(false).write(true).open(path)?;
     let r = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     Ok((r == 0).then_some(f))

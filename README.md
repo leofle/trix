@@ -572,6 +572,12 @@ Press **`alt+p`** and choose **New project** or press `n`. Give it a name, then 
 
 Use `alt+p` again to switch projects or return to `default`. The previous project's agents keep running. The top bar shows which workspace you're in. Each project has its own agent names and numbers, search, broadcasts, layouts, triage cases and saved workspace.
 
+To delete a project, press **`alt+p`**, highlight it, then press **`d`** or **`Delete`**. Read the warning, type the project name and press `enter`. Press `esc` to cancel. Deletion stops all of its agents and removes the saved workspace, layouts and triage cases. Deleting the active project returns you to `default`. The default workspace can't be deleted.
+
+**The project folder stays by default.** Trix removes clean worktrees the project created, including their ignored files and merged branches. It preserves unmerged branches, borrowed worktrees and worktrees with changes or other users. Check any worktrees left behind with `trix worktrees`.
+
+To also erase the folder, toggle the checkbox with `tab` and type `delete NAME`. **This permanently removes everything in that folder, including uncommitted files and local Git history.** Trix refuses to erase protected or shared folders and folders with remaining worktrees. If a check fails during cleanup, agents may already have stopped and clean worktrees may already have been removed.
+
 From a terminal outside trix you can also run these commands.
 
 ```sh
@@ -581,6 +587,8 @@ trix project ls
 trix project open shop claude codex    # omit the agent kinds to just open it
 trix -s shop spawn shell --name build  # starts in ~/code/shop
 trix -s shop ls --json
+trix project delete shop               # confirm by typing shop, keep ~/code/shop
+trix project delete docs --files       # confirm by typing delete docs, erase ./docs
 ```
 
 A project uses a dedicated [session](#sessions) of the same name. Choose an unused session name other than `default`. Trix stores a link to the folder under `$XDG_STATE_HOME/trix/projects/` (normally `~/.local/state/trix/projects/`). The link stays when the last agent closes.

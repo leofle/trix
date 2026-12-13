@@ -64,6 +64,7 @@ pub enum AppEvent {
     Kept(Vec<crate::offer::Found>),
     /// The close dialog's `r` took its worktrees away, or didn't.
     Cleaned(Vec<Result<String, String>>),
+    ProjectDeleted(Result<crate::project::delete::Report, String>),
     /// Attach / detach / control traffic; handled by the server loop.
     Session(SessionEvent),
 }
@@ -310,6 +311,7 @@ pub struct Search {
 pub enum Modal {
     New(NewForm),
     Projects { items: Vec<(String, PathBuf)>, sel: usize },
+    DeleteProject { plan: crate::project::delete::Plan, input: TextInput },
     NewProject { base: PathBuf, fields: [TextInput; 2], field: usize },
     Search(Search),
     Broadcast(TextInput, BroadcastTarget),
@@ -635,6 +637,7 @@ pub struct App {
     /// alt+d: let the client go, keep everything running.
     pub detach: bool,
     pub switch_project: Option<String>,
+    pub delete_self: Option<(crate::project::delete::Plan, std::fs::File)>,
     pub dirty: bool,
     pub started: Instant,
     /// When someone was last here and something last happened, in
@@ -776,6 +779,7 @@ impl App {
             quit: false,
             detach: false,
             switch_project: None,
+            delete_self: None,
             dirty: true,
             search_due: None,
             last_search: None,
@@ -2950,6 +2954,10 @@ impl App {
             AppEvent::Offer(token, found) => self.on_offer(token, found),
             AppEvent::Kept(found) => self.on_kept(found),
             AppEvent::Cleaned(done) => self.on_cleaned(done),
+            AppEvent::ProjectDeleted(result) => match result {
+                Ok(report) => self.toast(report.message, if report.kept { ToastKind::Info } else { ToastKind::Good }),
+                Err(e) => self.toast(e, ToastKind::Bad),
+            },
         }
     }
 
@@ -3321,6 +3329,7 @@ impl App {
                         _ => {}
                     }
                 }
+                Modal::DeleteProject { input, .. } => input.insert(s.lines().next().unwrap_or("")),
                 Modal::NewProject { fields, field, .. } => fields[*field].insert(s.lines().next().unwrap_or("")),
                 Modal::Broadcast(t, _) | Modal::Rename(_, t) => t.insert(&s.replace('\n', " ")),
                 Modal::Search(q) => {
@@ -3736,10 +3745,19 @@ impl App {
             return;
         }
         match modal {
-            Modal::Projects { .. } | Modal::NewProject { .. } if self.dialog_hidden.get() => {}
+            Modal::Projects { .. } | Modal::NewProject { .. } | Modal::DeleteProject { .. } if self.dialog_hidden.get() => {}
             Modal::Projects { items, sel } => match k.code {
                 KeyCode::Down | KeyCode::Tab => *sel = (*sel + 1) % (items.len() + 1),
                 KeyCode::Up | KeyCode::BackTab => *sel = (*sel + items.len()) % (items.len() + 1),
+                KeyCode::Delete | KeyCode::Char('d') if *sel > 0 && *sel < items.len() => {
+                    match crate::project::delete::Plan::new(&items[*sel].0) {
+                        Ok(plan) => {
+                            self.dialog_hidden.set(true); // Wait for the warning to be drawn.
+                            self.modal = Some(Modal::DeleteProject { plan, input: TextInput::default() });
+                        }
+                        Err(e) => self.toast(e, ToastKind::Bad),
+                    }
+                }
                 KeyCode::Enter if *sel < items.len() => {
                     let name = &items[*sel].0;
                     if name != crate::session::DEFAULT && let Err(e) = crate::project::root(name) {
@@ -3756,6 +3774,31 @@ impl App {
                     self.modal = Some(Modal::NewProject { base, fields: Default::default(), field: 0 });
                 }
                 _ => {}
+            },
+            Modal::DeleteProject { plan, input } => match k.code {
+                KeyCode::Tab | KeyCode::BackTab => {
+                    plan.files = !plan.files;
+                    *input = TextInput::default();
+                    self.dialog_hidden.set(true);
+                }
+                KeyCode::Enter if input.text == plan.confirmation() => {
+                    let Some(Modal::DeleteProject { plan, .. }) = self.modal.take() else { return };
+                    if plan.name == crate::session::name() {
+                        match plan.begin() {
+                            Ok(guard) => self.delete_self = Some((plan, guard)),
+                            Err(e) => self.toast(e, ToastKind::Bad),
+                        }
+                    } else {
+                        // The target's cleanup may ask this server who is using a worktree.
+                        let tx = self.tx.clone();
+                        self.toast(format!("deleting project {}…", plan.name), ToastKind::Info);
+                        std::thread::spawn(move || {
+                            let _ = tx.send(AppEvent::ProjectDeleted(plan.execute()));
+                        });
+                    }
+                }
+                KeyCode::Enter => self.toast("type the confirmation exactly to delete", ToastKind::Bad),
+                _ => { input.key(&k); }
             },
             Modal::NewProject { base, fields, field } => match k.code {
                 KeyCode::Tab | KeyCode::BackTab | KeyCode::Down | KeyCode::Up => *field = 1 - *field,
@@ -4918,7 +4961,7 @@ pub fn make_worktree(dir: &Path, name: &str) -> anyhow::Result<(PathBuf, String,
 /// True only when `path` is a live linked git worktree whose toplevel is
 /// `path` itself — not a plain leftover folder (where git would walk up to
 /// the main checkout) and not a folder with a broken `.git` file.
-fn is_git_worktree(path: &Path) -> bool {
+pub(crate) fn is_git_worktree(path: &Path) -> bool {
     if !path.join(".git").is_file() {
         return false;
     }
@@ -4970,6 +5013,7 @@ fn make_worktree_at(dir: &Path, name: &str, base: Option<&str>) -> anyhow::Resul
     if let Err(e) = crate::worktree::ensure_locked(&path) {
         eprintln!("trix: couldn't lock the worktree {}: {e}", path.display());
     }
+    crate::project::delete::track_tree(&path);
     Ok((path, branch, false))
 }
 

@@ -854,6 +854,10 @@ impl Others {
     }
 }
 
+pub fn users_except(tree: &Path, session: &str) -> Vec<String> {
+    users_from(tree, session, &gather(session))
+}
+
 pub fn seen() -> Seen {
     Seen(gather(""))
 }

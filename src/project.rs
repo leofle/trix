@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 
 use crate::{app, session};
 
+pub mod delete;
+
 fn dir() -> PathBuf {
     crate::worktree::state_dir().join("projects")
 }
@@ -131,6 +133,26 @@ pub fn command(args: &mut Vec<String>) -> Result<Option<String>, String> {
             let path = create(name, &folder)?;
             println!("created {name} in {} · trix project open {name}", app::tilde(&path));
         }
+        Some("delete") if args.len() == 3 || (args.len() == 4 && args[3] == "--files") => {
+            let mut plan = delete::Plan::new(&args[2])?;
+            plan.files = args.len() == 4;
+            plan.check()?;
+            eprintln!("Delete project '{}' and stop all its agents? This cannot be undone.", plan.name);
+            eprintln!("Removes saved agents, layouts, cases and clean project worktrees (including ignored files and merged branches).");
+            eprintln!("Dirty or shared worktrees stay. Folder {}", crate::hooks::printable(&plan.folder.display().to_string()));
+            if plan.files {
+                eprintln!("WARNING! Permanently delete the entire folder, including local Git history and uncommitted files.");
+            } else {
+                eprintln!("The project folder will be kept.");
+            }
+            eprintln!("Type '{}' to confirm, anything else to cancel.", plan.confirmation());
+            let mut input = String::new();
+            std::io::stdin().read_line(&mut input).map_err(|e| e.to_string())?;
+            if input.trim_end_matches(['\r', '\n']) != plan.confirmation() {
+                return Err("deletion cancelled".into());
+            }
+            println!("{}", plan.execute()?.message);
+        }
         Some("open") if args.len() >= 3 => {
             let name = args[2].clone();
             root(&name)?;
@@ -143,7 +165,7 @@ pub fn command(args: &mut Vec<String>) -> Result<Option<String>, String> {
             args.drain(..3);
             return Ok(Some(name));
         }
-        _ => return Err("use trix project create NAME [DIR], trix project open NAME [AGENT…], or trix project ls".into()),
+        _ => return Err("use trix project create NAME [DIR], trix project open NAME [AGENT…], trix project delete NAME [--files], or trix project ls".into()),
     }
     Ok(None)
 }

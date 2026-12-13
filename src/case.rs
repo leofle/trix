@@ -1409,6 +1409,7 @@ fn make_worktree(c: &Case, role: Role, env: &mut dyn Env) -> Result<PathBuf, Str
             env.git(&c.repo, &["worktree", "add", "--quiet", "--detach", &p, &sha])?
         }
     };
+    crate::project::delete::track_tree(&path);
     Ok(path)
 }
 
