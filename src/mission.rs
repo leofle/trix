@@ -69,6 +69,12 @@ fn provider(name: &str) -> Result<Kind, String> {
     Kind::from_label(name).filter(|k| k.takes_prompts()).ok_or_else(|| format!("choose a coding agent, not '{name}'"))
 }
 
+fn no_spend_data(name: &str) -> bool {
+    provider(name).is_ok_and(|k| !matches!(k, Kind::Claude | Kind::Codex | Kind::Antigravity))
+}
+
+const MISSING_SPEND: &str = "No spend data for some agents";
+
 fn message(text: &str, what: &str) -> Result<String, String> {
     let text = text.trim();
     if text.is_empty() || text.len() > 4096 || text.chars().any(|c| c.is_control() && !c.is_whitespace()) {
@@ -205,6 +211,8 @@ pub struct Mission {
     planner: Option<Task>,
     tasks: Vec<Task>,
     previous_spend: f64,
+    #[serde(default)]
+    unpriced: bool,
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
@@ -236,6 +244,15 @@ impl Mission {
     fn spent(&self) -> f64 {
         self.previous_spend + self.all().map(|t| t.spent).sum::<f64>()
     }
+    fn spend_warning(&self) -> Option<&'static str> {
+        let missing = self.all().any(|t| no_spend_data(t.step.agent.as_ref().unwrap_or(&self.agent)));
+        match (missing, self.unpriced) {
+            (true, true) => Some("Missing spend data and unpriced tokens"),
+            (true, false) => Some(MISSING_SPEND),
+            (false, true) => Some("Budget excludes unpriced tokens"),
+            _ => None,
+        }
+    }
     fn done(&self) -> usize {
         self.tasks.iter().filter(|t| t.status == Status::Done).count()
     }
@@ -258,7 +275,17 @@ impl Mission {
         }
     }
     fn summary(&self) -> String {
-        format!("{}  {}  {}/{}  ${:.2}/${:.2}  {}", self.id, self.label(), self.done(), self.tasks.len(), self.spent(), self.budget, self.goal)
+        let warning = self.spend_warning().map(|s| format!(" ({s})")).unwrap_or_default();
+        format!(
+            "{}  {}  {}/{}  ${:.2}/${:.2}{warning}  {}",
+            self.id,
+            self.label(),
+            self.done(),
+            self.tasks.len(),
+            self.spent(),
+            self.budget,
+            self.goal
+        )
     }
     /// Graph validation guarantees one task contains the whole result.
     fn result(&self) -> Option<&Task> {
@@ -338,6 +365,9 @@ pub fn dir(session: &str) -> PathBuf {
 }
 
 impl Board {
+    pub fn start_warning(&self, id: &str) -> Option<&'static str> {
+        self.get(id).ok()?.spend_warning()
+    }
     fn path() -> PathBuf {
         dir(session::name()).join("board.json")
     }
@@ -403,7 +433,13 @@ impl Board {
             }),
             Op::Show(id, json) => {
                 let m = self.get(&id)?;
-                if json { serde_json::to_string_pretty(m).map_err(|e| e.to_string()) } else { Ok(m.detail()) }
+                if json {
+                    let mut details = serde_json::to_value(m).map_err(|e| e.to_string())?;
+                    details["spend_warning"] = m.spend_warning().into();
+                    serde_json::to_string_pretty(&details).map_err(|e| e.to_string())
+                } else {
+                    Ok(m.detail())
+                }
             }
             Op::Export(id) => {
                 let m = self.get(&id)?;
@@ -452,6 +488,7 @@ impl Board {
                     planner,
                     tasks,
                     previous_spend: 0.0,
+                    unpriced: false,
                 });
                 Ok(id)
             }
@@ -551,6 +588,7 @@ impl App {
         for m in &mut board.items {
             let paused = m.paused;
             let over = m.over();
+            let mut unpriced = m.unpriced;
             for t in m.all_mut().filter(|t| t.folder.is_some()) {
                 let live = self.agents.iter().find(|a| match t.pane {
                     Some(id) => a.id == id,
@@ -558,9 +596,10 @@ impl App {
                 });
                 if let Some(a) = live {
                     t.pane = Some(a.id);
-                    let cost = self.cost_of(&a.spend).usd;
-                    if cost > t.spent {
-                        t.spent = cost;
+                    let cost = self.cost_of(&a.spend);
+                    unpriced |= cost.unpriced > 0;
+                    if cost.usd > t.spent {
+                        t.spent = cost.usd;
                         changed = true;
                     }
                 }
@@ -574,6 +613,10 @@ impl App {
                     notices.push(format!("{} exited before reporting", t.name));
                     changed = true;
                 }
+            }
+            if unpriced != m.unpriced {
+                m.unpriced = unpriced;
+                changed = true;
             }
             if over {
                 continue;
@@ -817,6 +860,7 @@ prompt="Build B"
             planner: None,
             tasks: parse_plan(PLAN).unwrap(),
             previous_spend: 0.0,
+            unpriced: false,
         });
         board
     }

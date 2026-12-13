@@ -426,8 +426,15 @@ pub fn handle(app: &mut App, mut stream: UnixStream, from: Option<u32>, req: Req
 }
 
 fn mission_request(app: &mut App, op: crate::mission::Op) -> Reply {
+    let start = matches!(op, crate::mission::Op::Start { .. });
     match app.mission_command(op) {
-        Ok(text) => Reply::ok(format!("{}\n", text.trim_end())),
+        Ok(text) => {
+            let mut reply = Reply::ok(format!("{}\n", text.trim_end()));
+            if start && let Some(warning) = app.missions.start_warning(&text) {
+                reply.err = format!("{warning}. The budget only counts reported, priced usage.");
+            }
+            reply
+        }
         Err(e) => Reply::fail(e),
     }
 }

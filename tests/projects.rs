@@ -589,3 +589,19 @@ exec /usr/bin/git "$@"
     assert_eq!(mission(&w, &id)["phase"], "cancelled");
     assert!(w.delete("shop", false, "shop").status.success());
 }
+
+#[test]
+fn mission_warns_when_a_worker_has_no_spend_data_and_keeps_stdout_scriptable() {
+    let mut w = disposable("budget");
+    w.repo("shop");
+    w.start("shop");
+    fs::write(w.root.join("jobs.toml"), "[[task]]\nid='check'\nprompt='Check the feature'\nagent='gemini'\n").unwrap();
+    let out = w.command(&["-s", "shop", "mission", "start", "Audit", "--file", "jobs.toml", "--agent", "codex", "--budget", "1"]).output().unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("No spend data"));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let id = stdout.trim();
+    assert_eq!(mission(&w, id)["id"], id);
+    assert_eq!(mission(&w, id)["spend_warning"], "No spend data for some agents");
+    assert!(w.run(&["-s", "shop", "mission", "show", id]).contains("$0.00/$1.00 (No spend data"));
+}

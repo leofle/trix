@@ -312,6 +312,9 @@ pub fn draw(f: &mut Frame, app: &App, p: &Panel, area: Rect, t: &Theme, hits: &m
             }
             hits.push((r, DialogHit::Field(i)));
         }
+        if no_spend_data(p.fields[1].text.trim()) {
+            f.render_widget(Paragraph::new(styled("No spend data · planner cost excluded", t.yellow)), line(6));
+        }
         f.render_widget(
             Paragraph::new("One planner starts in a worktree at HEAD. Review its plan before workers start. The budget pauses new launches only.")
                 .wrap(Wrap { trim: true })
@@ -342,16 +345,21 @@ pub fn draw(f: &mut Frame, app: &App, p: &Panel, area: Rect, t: &Theme, hits: &m
             styled(format!("   {} parallel", m.parallel), t.dim),
         ]);
         f.render_widget(Paragraph::new(meter), line(2));
+        let mut first = 4;
+        if let Some(warning) = m.spend_warning() {
+            f.render_widget(Paragraph::new(styled(warning, t.yellow)), line(3));
+        }
         if m.phase == Phase::Complete
             && let Some(task) = m.result()
         {
-            f.render_widget(Paragraph::new(styled(trunc(&format!("Final branch   trix/{}", task.name), w), t.green)), line(3));
+            first += u16::from(m.spend_warning().is_some());
+            f.render_widget(Paragraph::new(styled(trunc(&format!("Final branch   trix/{}", task.name), w), t.green)), line(first - 1));
         }
         let rows = m.all().count().min(((inner.height - 8) / 2) as usize);
         let top = (p.selected + 1).saturating_sub(rows);
         let selected = p.selected;
         for (i, task) in m.all().enumerate().skip(top).take(rows) {
-            let r = line(4 + (i - top) as u16);
+            let r = line(first + (i - top) as u16);
             let live = app.agents.iter().find(|a| Some(a.id) == task.pane);
             let (label, color) = match task.status {
                 Status::Running if m.phase == Phase::Cancelled => ("released", t.dim),
@@ -388,7 +396,7 @@ pub fn draw(f: &mut Frame, app: &App, p: &Panel, area: Rect, t: &Theme, hits: &m
             if !task.name.is_empty() {
                 info.push_str(&format!("  ·  trix/{}", task.name));
             }
-            let y = 4 + rows as u16;
+            let y = first + rows as u16;
             let detail = Rect { height: inner.height - y - 3, ..line(y + 1) };
             let lines = wrap_words(&info, w);
             let page = detail.height as usize;
