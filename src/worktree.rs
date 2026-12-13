@@ -119,13 +119,17 @@ impl RepoConfig {
     /// repository, no file, or a file that asks for nothing.
     pub fn load(dir: &Path) -> Result<Option<RepoConfig>, String> {
         let Some(root) = crate::app::main_checkout(dir) else { return Ok(None) };
+        Self::at(&root)
+    }
+
+    pub(crate) fn at(root: &Path) -> Result<Option<RepoConfig>, String> {
         let path = root.join(FILE);
         let text = match std::fs::read_to_string(&path) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(format!("{FILE}: {e}")),
         };
-        Self::parse(root, text)
+        Self::parse(root.to_owned(), text)
     }
 
     fn parse(root: PathBuf, text: String) -> Result<Option<RepoConfig>, String> {
@@ -635,9 +639,11 @@ struct Listing {
 /// A `trix ls --json` reply, read. `None`: not one.
 fn parse_listing(reply: &str) -> Option<Listing> {
     let reply: crate::control::Reply = serde_json::from_str(reply).ok()?;
+    if reply.code != 0 { return None; }
     let list: serde_json::Value = serde_json::from_str(&reply.out).ok()?;
     let path = |v: &serde_json::Value, key: &str| v.get(key).and_then(|c| c.as_str()).map(PathBuf::from);
-    let agents = list.get("agents")?.as_array()?.iter().filter_map(|a| Some((a.get("name")?.as_str()?.to_string(), ["cwd", "live_cwd"].iter().filter_map(|k| path(a, k)).collect()))).collect();
+    let folders = list.get("agents")?.as_array()?.iter().chain(list.get("pending_checkouts").and_then(|v| v.as_array()).into_iter().flatten());
+    let agents = folders.filter_map(|a| Some((a.get("name")?.as_str()?.to_string(), ["cwd", "live_cwd"].iter().filter_map(|k| path(a, k)).collect()))).collect();
     let pending = list.get("pending_restore").and_then(|p| p.as_array()).map(|p| p.iter().filter_map(|a| Some((a.get("name")?.as_str()?.to_string(), path(a, "cwd")?))).collect());
     Some(Listing { agents, pending })
 }
@@ -752,6 +758,10 @@ fn users_from(tree: &Path, me: &str, seen: &Elsewhere) -> Vec<String> {
 /// holder. Tests see only what they put in `SEEN`, never the developer's
 /// own sessions.
 fn gather(me: &str) -> Elsewhere {
+    gather_sessions(me, false)
+}
+
+fn gather_sessions(me: &str, occupancy_only: bool) -> Elsewhere {
     use crate::session::ClientMsg;
     if cfg!(test) {
         return SEEN.with(|s| s.borrow().clone());
@@ -765,28 +775,34 @@ fn gather(me: &str) -> Elsewhere {
             agent.name = "another agent".into();
         }
     }
-    let mut known: BTreeSet<String> = crate::session::candidates().into_iter().collect();
+    let candidates = crate::session::candidates();
+    let mut known: BTreeSet<String> = candidates.iter().cloned().collect();
     known.extend(saved.iter().map(|(s, _)| s.clone()));
     known.extend(read_ledger(&state_dir()).into_values().flat_map(|l| l.sessions));
-    let answers = crate::session::candidates()
-        .into_iter()
-        .filter(|s| s != me)
-        .map(|s| {
-            let protected = me.is_empty() && private(&s);
-            let req = if protected { crate::control::Request::Occupied } else { crate::control::Request::List { json: true } };
-            let ask = ClientMsg::Control { protocol: crate::control::CONTROL, from: None, req };
-            let answer = match crate::session::ask(&s, &ask) {
-                Ok(Some(text)) if protected => serde_json::from_str::<crate::control::Reply>(&text).ok()
+    let peers: Vec<_> = candidates.into_iter().filter(|s| s != me).map(|s| {
+        let protected = occupancy_only || (me.is_empty() && private(&s));
+        (s, protected)
+    }).collect();
+    let requests = peers.iter().map(|(s, protected)| {
+        let req = if *protected { crate::control::Request::Occupied } else { crate::control::Request::List { json: true } };
+        (s.clone(), ClientMsg::Control { protocol: crate::control::CONTROL, from: None, req })
+    }).collect();
+    // Only internal project cleanup can use the pre-1.8 listing fallback.
+    // Pane requests across project boundaries must stay occupancy-only.
+    let fallback: Option<fn() -> ClientMsg> = if occupancy_only { Some(|| crate::list_request(None)) } else { None };
+    let answers = peers.into_iter().zip(crate::session::ask_many_or(requests, fallback))
+        .map(|((s, protected), (reply, legacy))| {
+            let answer = match reply {
+                Ok(Some(text)) if protected && !legacy => serde_json::from_str::<crate::control::Reply>(&text).ok().filter(|r| r.code == 0)
                     .and_then(|r| serde_json::from_str(&r.out).ok()).map_or(Answer::Silent, Answer::Protected),
                 Ok(Some(text)) => {
                     let mut listing = parse_listing(&text);
-                    if private(&s) && let Some(l) = &mut listing {
+                    if (legacy || private(&s)) && let Some(l) = &mut listing {
                         for (name, _) in &mut l.agents { *name = "another agent".into(); }
                         for (name, _) in l.pending.iter_mut().flatten() { *name = "another agent".into(); }
                     }
                     Answer::Listed(listing)
                 }
-                Ok(None) if protected && crate::session::connect_to(&s).is_some() => Answer::Silent,
                 Ok(None) => Answer::Gone,
                 Err(()) => Answer::Silent,
             };
@@ -854,8 +870,11 @@ impl Others {
     }
 }
 
-pub fn users_except(tree: &Path, session: &str) -> Vec<String> {
-    users_from(tree, session, &gather(session))
+/// A single point-in-time check for a group of folders. Project deletion
+/// needs only occupancy, never a listing of other projects' agents.
+pub fn occupancy_except(session: &str) -> impl Fn(&Path) -> bool {
+    let seen = gather_sessions(session, true);
+    move |tree| !users_from(tree, session, &seen).is_empty()
 }
 
 pub fn seen() -> Seen {
