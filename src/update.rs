@@ -150,7 +150,8 @@ impl Plan {
             lines.push(format!("  {cmd}"));
         }
         lines.push(String::new());
-        lines.push("Your running workspace stays open; restart trix once it finishes.".into());
+        lines.push("This workspace stays on the active version during installation.".into());
+        lines.push("Quit stops all agents. Finish work, then quit and reopen trix.".into());
         lines
     }
 }

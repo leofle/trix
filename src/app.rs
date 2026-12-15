@@ -30,6 +30,7 @@ pub enum AppEvent {
     MissionChecked(Box<crate::mission::Checked>),
     SearchReady(std::sync::Weak<()>, Vec<Hit>, usize, bool),
     CheckoutReady(Box<Result<checkout::Outcome, String>>),
+    PreviewReady,
     DeleteChecked(Arc<crate::project::delete::Plan>, Result<std::fs::File, String>),
     Key(KeyEvent),
     Mouse(MouseEvent),
@@ -174,6 +175,12 @@ impl TextInput {
     }
 }
 
+#[derive(Clone, Copy)]
+pub enum DestinationChange {
+    NameTaken,
+    CheckoutChanged,
+}
+
 pub struct NewForm {
     pub kind: Kind,
     /// The kind row's main kinds (`[new] kinds`), as of opening.
@@ -198,6 +205,10 @@ pub struct NewForm {
     /// Enter found no such folder and offered to make it: Enter again on
     /// the same path does. Any other key takes the offer back.
     pub create: Option<PathBuf>,
+    preview: Option<Box<checkout::Preview>>,
+    /// An automatic destination change needs a different key before Enter
+    /// can launch. Traditional terminals report held Enter as fresh presses.
+    pub review: Option<DestinationChange>,
 }
 
 /// A repository's `.trix.toml` wants to run things: yours to read first.
@@ -212,45 +223,15 @@ pub struct TrustAsk {
 pub const NEW_FIELDS: [&str; 6] = ["Agent", "Folder", "Name", "Prompt", "Worktree", "Args"];
 
 impl NewForm {
-    /// The Folder field's text changed: its list follows, and the name
-    /// suggested with it, until you type one.
-    fn dir_changed(&mut self) {
-        self.folders.edited(&self.dir.text);
-        if self.name_touched {
-            return;
+    /// Handle folder navigation before the form. A completion or selection
+    /// that fills the field takes the same path as a typed or pasted edit.
+    fn folder_key(&mut self, k: &KeyEvent) -> Tab {
+        match k.code {
+            KeyCode::Down | KeyCode::Up if self.folders.step(k.code == KeyCode::Down) => Tab::Chose,
+            KeyCode::Enter => self.folders.chosen().map_or(Tab::Next, |s| Tab::Fill(s.text.clone())),
+            KeyCode::Tab => self.folders.tab(&self.dir.text),
+            _ => Tab::Next,
         }
-        let suggested = self.folders.resolve(&self.dir.text).file_name().map(|s| slug(&s.to_string_lossy())).unwrap_or_default();
-        if !suggested.is_empty() {
-            self.name = TextInput::new(&suggested);
-        }
-    }
-
-    /// The field takes a folder from its list, or tab's completion.
-    fn fill_dir(&mut self, text: &str) {
-        self.dir = TextInput::new(text);
-        self.dir_changed();
-    }
-
-    /// The keys the Folder field's list takes before the form does: ↑↓
-    /// through it, enter for the folder chosen, tab to complete. False for
-    /// a key that is still the form's.
-    fn folder_key(&mut self, k: &KeyEvent) -> bool {
-        let fill = match k.code {
-            KeyCode::Down => return self.folders.step(true),
-            KeyCode::Up => return self.folders.step(false),
-            KeyCode::Enter => match self.folders.chosen() {
-                Some(s) => s.text.clone(),
-                None => return false,
-            },
-            KeyCode::Tab => match self.folders.tab(&self.dir.text) {
-                Tab::Fill(text) => text,
-                Tab::Chose => return true,
-                Tab::Next => return false,
-            },
-            _ => return false,
-        };
-        self.fill_dir(&fill);
-        true
     }
 
     /// The kinds under "more ▸": every one not on the main row, so a kind
@@ -322,7 +303,7 @@ pub enum Modal {
     Preparing(String),
     CheckingDelete(Arc<crate::project::delete::Plan>),
     New(NewForm),
-    Projects { items: Vec<(String, PathBuf)>, sel: usize },
+    Projects { items: Vec<(String, PathBuf, Option<usize>)>, sel: usize },
     DeleteProject { plan: crate::project::delete::Plan, input: TextInput },
     NewProject { base: PathBuf, fields: [TextInput; 2], field: usize },
     Search(Search),
@@ -338,6 +319,7 @@ pub enum Modal {
     /// A fresh server found a saved workspace: bring it back?
     Restore(usize),
     Help,
+    Guide(std::cell::Cell<usize>),
     /// alt+$: what each model cost in a month (this one, or one before).
     Spend(SpendModal),
     Menu(Menu),
@@ -947,6 +929,9 @@ impl App {
     /// A terminal attached: it starts from a blank screen and its own folder.
     pub fn on_attach(&mut self, cwd: PathBuf) {
         self.hits = HitMap::default();
+        if matches!(self.modal, Some(Modal::New(_) | Modal::TrustSetup(_))) {
+            self.dialog_hidden.set(true);
+        }
         self.clock.attached(std::time::SystemTime::now());
         if cwd.is_dir() {
             self.start_dir = cwd;
@@ -2018,14 +2003,23 @@ impl App {
             error: None,
             skip_setup: false,
             create: None,
+            preview: None,
+            review: None,
         };
-        f.name = TextInput::new(&self.suggest_name(&dir));
+        f.name = TextInput::new(&self.unique_name(&folder_name(&dir)));
         self.modal = Some(Modal::New(f));
     }
 
-    fn suggest_name(&self, dir: &Path) -> String {
-        let base = dir.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "agent".into());
-        self.unique_name(&slug(&base))
+    // A changed folder uses the same collision-free suggestion as opening
+    // the form. Leave a manually entered name alone, including pasted text.
+    fn folder_edited(&mut self) {
+        let pending = self.pending_names();
+        let Some(Modal::New(f)) = &mut self.modal else { return };
+        f.folders.edited(&f.dir.text);
+        if !f.name_touched {
+            let base = folder_name(&f.folders.resolve(&f.dir.text));
+            f.name = TextInput::new(&unique_with(&self.agents, &pending, &base));
+        }
     }
 
     pub fn unique_name(&self, base: &str) -> String {
@@ -2250,6 +2244,11 @@ impl App {
     fn launch_form(&mut self) {
         let pending = self.pending_names();
         let Some(Modal::New(f)) = &mut self.modal else { return };
+        // The previous frame may describe another folder, name or mode.
+        // Never accept an edit followed by Enter before its preview is drawn.
+        if self.dialog_hidden.get() || f.review.is_some() || !matches!(f.destination(), Some(Ok(_))) {
+            return;
+        }
         let kind = f.kind;
         // A relative path starts where the form opened, as its completions do.
         let mut cwd = f.folders.resolve(&f.dir.text);
@@ -2313,7 +2312,23 @@ impl App {
             typed
         } else {
             let base = if typed.is_empty() { "agent".to_string() } else { typed };
-            unique_with(&self.agents, &pending, &base)
+            let available = unique_with(&self.agents, &pending, &base);
+            // A peer can claim a suggestion after the form was drawn, even
+            // while the setup trust prompt is open. Never change trees silently.
+            if f.worktree && available != base {
+                // Regenerate from the folder so web-2 advances to web-3.
+                let suggestion = if f.name_touched {
+                    available
+                } else {
+                    unique_with(&self.agents, &pending, &folder_name(&f.folders.resolve(&f.dir.text)))
+                };
+                f.name = TextInput::new(&suggestion);
+                f.field = 2;
+                f.review = Some(DestinationChange::NameTaken);
+                self.dialog_hidden.set(true);
+                return;
+            }
+            available
         };
         let spec = Spawn {
             kind,
@@ -2455,8 +2470,8 @@ impl App {
                     if self.pending_name(n) || self.agents.iter().any(|a| a.name == n) {
                         return Some(Skip::Agent);
                     }
-                    let path = worktree_path(&root, &slug(n));
-                    let branch = format!("refs/heads/trix/{}", worktree_name(&slug(n)));
+                    let (path, branch) = worktree_target(&root, &slug(n));
+                    let branch = format!("refs/heads/{branch}");
                     if path.exists() || git(&root, &["rev-parse", "--verify", "--quiet", &branch]).is_some() {
                         return Some(Skip::Leftover);
                     }
@@ -2747,7 +2762,7 @@ impl App {
     /// and so does a review with notes not sent yet, or a git step under way.
     fn close_view_modal(&mut self) {
         let close = match &self.modal {
-            Some(Modal::Help | Modal::Spend(_) | Modal::Menu(_) | Modal::Search(_) | Modal::Settings(_)) => true,
+            Some(Modal::Help | Modal::Guide(_) | Modal::Spend(_) | Modal::Menu(_) | Modal::Search(_) | Modal::Settings(_)) => true,
             Some(Modal::Missions(p)) => p.browsing(),
             Some(Modal::Review(r)) => r.notes.is_empty() && r.busy.is_none() && matches!(r.mode, crate::review::Mode::Browse),
             _ => false,
@@ -2802,6 +2817,9 @@ impl App {
             AppEvent::Resize => {
                 // Input can arrive in the same batch, before the next draw.
                 self.hits = HitMap::default();
+                if matches!(self.modal, Some(Modal::Missions(_) | Modal::New(_) | Modal::TrustSetup(_))) {
+                    self.dialog_hidden.set(true);
+                }
                 self.resize_pending = false;
                 self.dirty = true;
             }
@@ -2979,6 +2997,7 @@ impl App {
                 }
             }
             AppEvent::MissionChecked(done) => self.mission_checked(*done),
+            AppEvent::PreviewReady => self.dirty = true,
             AppEvent::CheckoutReady(done) => self.checkout_done(*done),
             AppEvent::Cleaned(done) => self.on_cleaned(done),
             AppEvent::ProjectDeleted(result) => match result {
@@ -3144,6 +3163,11 @@ impl App {
                 let mut items = crate::project::list();
                 items.insert(0, (crate::session::DEFAULT.into(), PathBuf::new()));
                 let sel = items.iter().position(|(name, _)| name == crate::session::name()).unwrap_or(0);
+                // Snapshot counts once, without contacting other session servers.
+                let items = items.into_iter().map(|(name, path)| {
+                    let saved = if name == crate::session::name() { None } else { state::saved_count(&name) };
+                    (name, path, saved)
+                }).collect();
                 self.modal = Some(Modal::Projects { items, sel });
             }
             Action::Jump => self.focus_number(n + 1),
@@ -3354,9 +3378,12 @@ impl App {
                     match f.field {
                         1 => {
                             f.dir.insert(first);
-                            f.dir_changed();
+                            self.folder_edited();
                         }
-                        2 => f.name.insert(first),
+                        2 => {
+                            f.name.insert(first);
+                            f.name_touched = true;
+                        }
                         3 => f.prompt.insert(&s.replace('\n', " ")),
                         5 => f.args.insert(first),
                         _ => {}
@@ -3730,8 +3757,8 @@ impl App {
             }
             (DialogHit::Folder(i), Some(Modal::New(f))) => {
                 if let Some(s) = f.folders.list.get(i) {
-                    let text = s.text.clone();
-                    f.fill_dir(&text);
+                    f.dir = TextInput::new(&s.text);
+                    self.folder_edited();
                 }
             }
             (DialogHit::Field(i), Some(Modal::New(f))) => {
@@ -3869,7 +3896,7 @@ impl App {
                 _ => { fields[*field].key(&k); }
             },
             // Keys it doesn't show do nothing: no trusting what you can't read.
-            Modal::TrustSetup(_) if self.dialog_hidden.get() => {}
+            Modal::TrustSetup(_) if self.dialog_hidden.get() || k.kind == KeyEventKind::Repeat => {}
             Modal::TrustSetup(ask) => {
                 let press = match k.code {
                     KeyCode::Char('y') => Some(0),
@@ -3961,7 +3988,22 @@ impl App {
             }
             // Handled above.
             Modal::Menu(_) | Modal::Settings(_) | Modal::Review(_) => {}
+            Modal::Help if matches!(k.code, KeyCode::Tab | KeyCode::Down | KeyCode::PageDown) => {
+                self.modal = Some(Modal::Guide(Default::default()));
+            }
             Modal::Help => self.modal = None,
+            Modal::Guide(offset) => match k.code {
+                KeyCode::Tab | KeyCode::BackTab => self.modal = Some(Modal::Help),
+                KeyCode::Up => offset.set(offset.get().saturating_sub(1)),
+                KeyCode::Down => offset.set(offset.get().saturating_add(1)),
+                KeyCode::Home => offset.set(0),
+                KeyCode::End => offset.set(usize::MAX),
+                KeyCode::PageUp | KeyCode::PageDown => {
+                    let step = self.hits.area.height.saturating_sub(6).clamp(1, 18) as usize;
+                    offset.set(if k.code == KeyCode::PageUp { offset.get().saturating_sub(step) } else { offset.get().saturating_add(step) });
+                }
+                _ => {}
+            },
             Modal::Spend(s) => match k.code {
                 KeyCode::Left | KeyCode::Char('h') => s.step_prev(&crate::ledger::dir(), crate::ledger::Ym::now()),
                 // Not past this month: there's nothing there yet.
@@ -4060,11 +4102,10 @@ impl App {
                     self.close_check = None;
                 }
             }
-            Modal::Rename(_, _) | Modal::Broadcast(..) | Modal::New(_) if k.code == KeyCode::Enter && self.dialog_hidden.get() => {
+            Modal::Rename(_, _) | Modal::Broadcast(..) if k.code == KeyCode::Enter && self.dialog_hidden.get() => {
                 let what = match modal {
                     Modal::Rename(..) => "the new name",
-                    Modal::Broadcast(..) => "the message",
-                    _ => "what would launch",
+                    _ => "the message",
                 };
                 self.toast(format!("the window is too short to show {what}: make it taller"), ToastKind::Bad);
             }
@@ -4119,12 +4160,36 @@ impl App {
                 }
             },
             Modal::New(f) => {
+                if k.code == KeyCode::Enter && k.kind == KeyEventKind::Repeat {
+                    return;
+                }
+                if k.code == KeyCode::Tab && f.review.is_some() && !self.dialog_hidden.get() && matches!(f.destination(), Some(Ok(_))) {
+                    if k.kind == KeyEventKind::Press {
+                        f.review = None;
+                        self.dialog_hidden.set(true); // Show the launch action before it can fire.
+                    }
+                    return;
+                }
+                if k.code == KeyCode::Enter && self.dialog_hidden.get() && f.folders.chosen().is_none() {
+                    if matches!(f.destination(), Some(Err(_))) {
+                        f.preview = None;
+                    }
+                    return;
+                }
                 f.error = None;
                 if k.code != KeyCode::Enter {
                     f.create = None;
                 }
-                if f.field == 1 && f.folder_key(&k) {
-                    return;
+                if f.field == 1 {
+                    match f.folder_key(&k) {
+                        Tab::Fill(text) => {
+                            f.dir = TextInput::new(&text);
+                            self.folder_edited();
+                            return;
+                        }
+                        Tab::Chose => return,
+                        Tab::Next => {}
+                    }
                 }
                 let n = NEW_FIELDS.len();
                 match k.code {
@@ -4157,7 +4222,7 @@ impl App {
                     1 => {
                         let was = f.dir.text.clone();
                         if k.code != KeyCode::Tab && f.dir.key(&k) && f.dir.text != was {
-                            f.dir_changed();
+                            self.folder_edited();
                         }
                     }
                     2 => {
@@ -4654,7 +4719,10 @@ impl App {
                     if self.available_update().is_some() {
                         self.open_update();
                     } else if self.restart_for_update().is_some() {
-                        self.run(Action::Quit, 0);
+                        // A changed executable needs a manual relaunch. Show
+                        // the effect even in an empty workspace.
+                        self.modal = Some(Modal::ConfirmQuit(1));
+                        self.dialog_hidden.set(true);
                     }
                     self.dirty = true;
                     return;
@@ -4974,6 +5042,10 @@ fn skipped_note(family: &str, skipped: &[(u32, Skip)]) -> Option<String> {
     (!parts.is_empty()).then(|| parts.into_iter().map(|(_, p)| p).collect::<Vec<_>>().join("; "))
 }
 
+fn folder_name(dir: &Path) -> String {
+    dir.file_name().map(|s| slug(&s.to_string_lossy())).unwrap_or_else(|| "agent".into())
+}
+
 /// A name not held by an agent or another launch in progress.
 fn unique_with(agents: &[Agent], also: &[String], base: &str) -> String {
     let taken = |n: &str| agents.iter().any(|a| a.name == n) || also.iter().any(|a| a == n);
@@ -5057,6 +5129,10 @@ fn worktree_path(root: &Path, name: &str) -> PathBuf {
     root.join(".trix/worktrees").join(worktree_name(name))
 }
 
+fn worktree_target(root: &Path, name: &str) -> (PathBuf, String) {
+    (worktree_path(root, name), format!("trix/{}", worktree_name(name)))
+}
+
 /// The checkout a planned trix worktree path (`<repo>/.trix/worktrees/<name>`)
 /// belongs to, when `<repo>` exists on disk.
 fn worktree_repo(path: &Path) -> Option<PathBuf> {
@@ -5110,9 +5186,7 @@ fn make_worktree_in(root: PathBuf, common: PathBuf, name: &str, base: Option<&st
         let _ = std::fs::create_dir_all(common.join("info"));
         let _ = std::fs::write(&exclude, format!("{existing}{}.trix/\n", if existing.is_empty() || existing.ends_with('\n') { "" } else { "\n" }));
     }
-    let path = worktree_path(&root, name);
-    let name = &worktree_name(name);
-    let branch = format!("trix/{name}");
+    let (path, branch) = worktree_target(&root, name);
     if path.exists() {
         if is_git_worktree(&path) {
             return Ok((path, branch, true));
@@ -5810,7 +5884,7 @@ mod tests {
         app.open_new();
         key(&mut app, KeyCode::Enter);
         assert!(app.agents.is_empty() && matches!(app.modal, Some(Modal::New(_))), "launched what it couldn't show");
-        assert!(app.toast.take().is_some_and(|t| t.text.contains("what would launch")), "and says why, in its own words");
+        assert!(draw_at(&mut app, 60, 7).contains("Resize to see destination"));
         // Esc still closes it.
         key(&mut app, KeyCode::Esc);
         assert!(app.modal.is_none());
@@ -6758,11 +6832,12 @@ mod tests {
     }
 
     fn worktree_form(dir: &Path, name: &str) -> Modal {
-        Modal::New(NewForm { kind: Kind::Custom, main: Vec::new(), more: false, field: 0, top: Default::default(), name: TextInput::new(name), name_touched: true, dir: TextInput::new(&dir.display().to_string()), folders: Folders::new(dir.to_path_buf(), Vec::new(), ""), prompt: TextInput::default(), worktree: true, args: TextInput::new("exec sleep 60"), error: None, skip_setup: false, create: None })
+        Modal::New(NewForm { kind: Kind::Custom, main: Vec::new(), more: false, field: 0, top: Default::default(), name: TextInput::new(name), name_touched: true, dir: TextInput::new(&dir.display().to_string()), folders: Folders::new(dir.to_path_buf(), Vec::new(), ""), prompt: TextInput::default(), worktree: true, args: TextInput::new("exec sleep 60"), error: None, skip_setup: false, create: None, preview: None, review: None })
     }
 
     fn asked(app: &mut App, dir: &Path, name: &str) {
         app.modal = Some(worktree_form(dir, name));
+        draw_at(app, 120, 30);
         app.launch_form();
         assert!(matches!(app.modal, Some(Modal::TrustSetup(_))), "the form asks first");
         assert!(!worktree_path(dir, name).exists(), "and makes nothing yet");
@@ -6804,6 +6879,7 @@ mod tests {
         git_out(&dir, &["commit", "-q", "-m", "init"]);
         let mut app = test_app();
         app.modal = Some(worktree_form(&dir, "x"));
+        draw_at(&mut app, 120, 30);
         app.launch_form();
         assert_eq!(app.agents.len(), 1, "{:?}", app.toast.as_ref().map(|t| &t.text));
         // The original has moved on from main, and has every kind of change.
@@ -6858,6 +6934,7 @@ mod tests {
         std::fs::remove_file(dir.join(".trix.toml")).unwrap();
         let mut app = test_app();
         app.modal = Some(worktree_form(&dir, name));
+        draw_at(&mut app, 120, 30);
         app.launch_form();
         assert_eq!(app.agents.len(), 1, "{:?}", app.toast.as_ref().map(|t| &t.text));
         (app, dir)
@@ -6958,6 +7035,7 @@ mod tests {
         app.modal = Some(worktree_form(&dir, "foo"));
         // Named foo already: rename the first so the name is free.
         app.agents[0].name = "first".into();
+        draw_at(&mut app, 120, 30);
         app.launch_form();
         assert!(app.modal.is_none(), "this session's agent in a subfolder doesn't stop a reuse");
         assert_eq!(last_name(&app), "foo");
@@ -6967,6 +7045,7 @@ mod tests {
         // Another session's agent, in a folder under it: refused, by name.
         crate::worktree::pretend_users("sidebar", "foo", &sub);
         app.modal = Some(worktree_form(&dir, "foo"));
+        draw_at(&mut app, 120, 30);
         app.launch_form();
         let Some(Modal::New(f)) = &app.modal else { panic!("the form stays open") };
         assert_eq!(f.error.as_deref(), Some("trix/foo is foo's worktree in session sidebar: pick another name"));
@@ -7090,6 +7169,7 @@ mod tests {
         let mut app = test_app();
         // Typed ahead: the Enter that opened it and a `y`, before any frame.
         app.modal = Some(worktree_form(&dir, "w"));
+        draw_at(&mut app, 120, 30);
         app.launch_form();
         trust_key(&mut app, KeyCode::Char('y'));
         trust_key(&mut app, KeyCode::Enter);
@@ -7802,16 +7882,18 @@ mod tests {
         app.agents.push(a);
         let tmp = std::env::temp_dir();
         let form = |name: &str, touched: bool| {
-            let mut f = NewForm { kind: Kind::Custom, main: Vec::new(), more: false, field: 0, top: Default::default(), name: TextInput::new(name), name_touched: touched, dir: TextInput::new(&tmp.display().to_string()), folders: Folders::new(tmp.clone(), Vec::new(), ""), prompt: TextInput::default(), worktree: false, args: TextInput::new("exec sleep 60"), error: None, skip_setup: false, create: None };
+            let mut f = NewForm { kind: Kind::Custom, main: Vec::new(), more: false, field: 0, top: Default::default(), name: TextInput::new(name), name_touched: touched, dir: TextInput::new(&tmp.display().to_string()), folders: Folders::new(tmp.clone(), Vec::new(), ""), prompt: TextInput::default(), worktree: false, args: TextInput::new("exec sleep 60"), error: None, skip_setup: false, create: None, preview: None, review: None };
             f.args = TextInput::new("exec sleep 60");
             Modal::New(f)
         };
         app.modal = Some(form("web", true));
+        draw_at(&mut app, 120, 30);
         app.launch_form();
         let Some(Modal::New(f)) = &app.modal else { panic!("the form stays open") };
         assert_eq!(f.error.as_deref(), Some("there is already an agent named 'web'"));
 
         app.modal = Some(form("web", false));
+        draw_at(&mut app, 120, 30);
         app.launch_form();
         assert!(app.modal.is_none());
         assert_eq!(app.agents.last().unwrap().name, "web-2", "a suggested name is made unique");
@@ -7821,6 +7903,7 @@ mod tests {
             f.prompt = TextInput::new("do it");
         }
         app.modal = Some(f);
+        draw_at(&mut app, 120, 30);
         app.launch_form();
         let Some(Modal::New(f)) = &app.modal else { panic!("the form stays open") };
         assert!(f.error.as_deref().unwrap().contains("takes no prompt"));
@@ -7841,12 +7924,15 @@ mod tests {
         let root = std::env::temp_dir().join(format!("trix-mkdir-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let want = root.join("new/nested");
-        let enter = |app: &mut App| app.modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let enter = |app: &mut App| {
+            draw_at(app, 120, 30);
+            app.modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        };
         let error = |app: &App| match &app.modal {
             Some(Modal::New(f)) => f.error.clone(),
             _ => None,
         };
-        app.modal = Some(Modal::New(NewForm { kind: Kind::Custom, main: Vec::new(), more: false, field: 0, top: Default::default(), name: TextInput::new("mk"), name_touched: true, dir: TextInput::new(&want.display().to_string()), folders: Folders::new(root.clone(), Vec::new(), ""), prompt: TextInput::default(), worktree: false, args: TextInput::new("exec sleep 60"), error: None, skip_setup: false, create: None }));
+        app.modal = Some(Modal::New(NewForm { kind: Kind::Custom, main: Vec::new(), more: false, field: 0, top: Default::default(), name: TextInput::new("mk"), name_touched: true, dir: TextInput::new(&want.display().to_string()), folders: Folders::new(root.clone(), Vec::new(), ""), prompt: TextInput::default(), worktree: false, args: TextInput::new("exec sleep 60"), error: None, skip_setup: false, create: None, preview: None, review: None }));
         // The first enter only offers.
         enter(&mut app);
         assert!(error(&app).unwrap().ends_with("enter again to create it"));
@@ -7862,14 +7948,14 @@ mod tests {
         // A file in the way is no folder to make.
         let file = root.join("file");
         std::fs::write(&file, "").unwrap();
-        app.modal = Some(Modal::New(NewForm { kind: Kind::Custom, main: Vec::new(), more: false, field: 0, top: Default::default(), name: TextInput::new("mk2"), name_touched: true, dir: TextInput::new(&file.display().to_string()), folders: Folders::new(root.clone(), Vec::new(), ""), prompt: TextInput::default(), worktree: false, args: TextInput::new("exec sleep 60"), error: None, skip_setup: false, create: None }));
+        app.modal = Some(Modal::New(NewForm { kind: Kind::Custom, main: Vec::new(), more: false, field: 0, top: Default::default(), name: TextInput::new("mk2"), name_touched: true, dir: TextInput::new(&file.display().to_string()), folders: Folders::new(root.clone(), Vec::new(), ""), prompt: TextInput::default(), worktree: false, args: TextInput::new("exec sleep 60"), error: None, skip_setup: false, create: None, preview: None, review: None }));
         enter(&mut app);
         enter(&mut app);
         assert!(error(&app).unwrap().starts_with("not a folder"));
         // A broken symlink in the way is also no folder to make.
         let link = root.join("dangling");
         std::os::unix::fs::symlink(root.join("missing-target"), &link).unwrap();
-        app.modal = Some(Modal::New(NewForm { kind: Kind::Custom, main: Vec::new(), more: false, field: 0, top: Default::default(), name: TextInput::new("mk3"), name_touched: true, dir: TextInput::new(&link.display().to_string()), folders: Folders::new(root.clone(), Vec::new(), ""), prompt: TextInput::default(), worktree: false, args: TextInput::new("exec sleep 60"), error: None, skip_setup: false, create: None }));
+        app.modal = Some(Modal::New(NewForm { kind: Kind::Custom, main: Vec::new(), more: false, field: 0, top: Default::default(), name: TextInput::new("mk3"), name_touched: true, dir: TextInput::new(&link.display().to_string()), folders: Folders::new(root.clone(), Vec::new(), ""), prompt: TextInput::default(), worktree: false, args: TextInput::new("exec sleep 60"), error: None, skip_setup: false, create: None, preview: None, review: None }));
         enter(&mut app);
         assert!(error(&app).unwrap().starts_with("not a folder"));
         for a in &app.agents {
@@ -7878,13 +7964,189 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// Read the actual cells under the action, including wrapped path rows.
+    fn assert_destination(app: &mut App, action: &str, path: &Path) {
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        term.draw(|f| crate::ui::draw(f, app)).unwrap();
+        let buf = term.backend().buffer();
+        let rows: Vec<String> = (0..24).map(|y| (7..73).map(|x| buf[(x, y)].symbol()).collect()).collect();
+        let start = rows.iter().position(|r| r.trim() == action).unwrap_or_else(|| panic!("missing {action}: {rows:?}")) + 1;
+        let want = tilde(path);
+        let shown = rows[start..].iter().take(want.chars().count().div_ceil(66)).cloned().collect::<String>();
+        assert_eq!(shown.trim_end(), want);
+        assert!(!app.dialog_hidden.get());
+    }
+
+    #[test]
+    fn worktree_preview_uses_the_main_checkout_from_nested_and_linked_folders() {
+        let (mut app, repo) = repo_with_agent("preview-root", "first");
+        for (base, name) in [(repo.clone(), "second"), (app.agents[0].cwd.clone(), "third")] {
+            let nested = base.join("src/package");
+            std::fs::create_dir_all(&nested).unwrap();
+            app.modal = Some(worktree_form(&nested, name));
+            let expected = repo.join(".trix/worktrees").join(name);
+            assert_destination(&mut app, &format!("Create worktree · trix/{name}"), &expected);
+            assert!(!expected.exists());
+            trust_key(&mut app, KeyCode::Enter);
+            assert_eq!(app.agents.last().unwrap().cwd, expected);
+            assert!(!nested.join(".trix").exists());
+        }
+        stop_all(&app);
+    }
+
+    fn accept_changed_destination(app: &mut App) {
+        // Both tagged repeats and repeated plain presses can cross frames.
+        let before = app.agents.len();
+        let mut repeat: KeyEvent = KeyCode::Enter.into();
+        repeat.kind = KeyEventKind::Repeat;
+        for key in [repeat, KeyCode::Enter.into(), KeyCode::Enter.into()] {
+            app.handle(AppEvent::Key(key));
+            let shown = draw_at(app, 120, 30);
+            assert!(shown.contains("tab accept destination") && !shown.contains("enter launch"), "{shown}");
+            assert_eq!(app.agents.len(), before);
+        }
+        trust_key(app, KeyCode::Tab);
+        trust_key(app, KeyCode::Enter);
+        assert_eq!(app.agents.len(), before, "wait for the launch action to be drawn");
+        assert!(draw_at(app, 120, 30).contains("enter launch"));
+        app.handle(AppEvent::Key(repeat));
+        assert_eq!(app.agents.len(), before);
+    }
+
+    #[test]
+    fn worktree_preview_rechecks_reuse_and_the_actual_branch_before_launch() {
+        crate::worktree::pretend_nobody();
+        let mut app = test_app();
+        let repo = repo_with_setup("preview-race");
+        std::fs::remove_file(repo.join(".trix.toml")).unwrap();
+        app.modal = Some(worktree_form(&repo, "demo"));
+        let tree = repo.join(".trix/worktrees/demo");
+        assert_destination(&mut app, "Create worktree · trix/demo", &tree);
+        make_worktree(&repo, "demo").unwrap();
+        trust_key(&mut app, KeyCode::Enter);
+        trust_key(&mut app, KeyCode::Enter);
+        assert!(app.agents.is_empty());
+        assert_destination(&mut app, "Reuse worktree · trix/demo", &tree);
+        accept_changed_destination(&mut app);
+        git_out(&tree, &["checkout", "-qb", "other"]);
+        trust_key(&mut app, KeyCode::Enter);
+        assert!(app.agents.is_empty());
+        assert_destination(&mut app, "Reuse worktree · other", &tree);
+        accept_changed_destination(&mut app);
+        trust_key(&mut app, KeyCode::Enter);
+        assert_eq!(app.agents[0].cwd, tree);
+        assert_eq!(git_out(&tree, &["branch", "--show-current"]), "other");
+        assert!(app.agents[0].activity.contains("reusing worktree on other"));
+        stop_all(&app);
+    }
+
+    #[test]
+    fn launch_waits_for_the_complete_destination_after_edits_and_resize() {
+        let mut app = test_app();
+        let repo = repo_with_setup("preview-short");
+        std::fs::remove_file(repo.join(".trix.toml")).unwrap();
+        app.modal = Some(worktree_form(&repo, "demo"));
+        let enter = |app: &mut App| trust_key(app, KeyCode::Enter);
+        enter(&mut app);
+        assert!(app.agents.is_empty(), "no frame yet");
+        assert_destination(&mut app, "Create worktree · trix/demo", &repo.join(".trix/worktrees/demo"));
+        app.handle(AppEvent::Resize);
+        enter(&mut app);
+        for (w, h) in [(80, 8), (28, 24), (40, 9)] {
+            let text = draw_at(&mut app, w, h);
+            assert!(text.contains("Resize") && !text.contains("enter launch"), "{text}");
+            enter(&mut app);
+            assert!(app.agents.is_empty() && !repo.join(".trix").exists());
+        }
+        draw_at(&mut app, 120, 30);
+        let Some(Modal::New(form)) = &mut app.modal else { unreachable!() };
+        form.field = 2;
+        app.handle(AppEvent::Paste("-new".into()));
+        enter(&mut app);
+        assert!(app.agents.is_empty() && !repo.join(".trix").exists());
+        let tree = repo.join(".trix/worktrees/demo-new");
+        assert_destination(&mut app, "Create worktree · trix/demo-new", &tree);
+        enter(&mut app);
+        assert_eq!(app.agents[0].cwd, tree);
+        stop_all(&app);
+    }
+
+    #[test]
+    fn worktree_preview_matches_the_checkout_even_if_a_suggestion_is_taken() {
+        let mut app = test_app();
+        let repo = repo_with_setup("preview-name");
+        std::fs::remove_file(repo.join(".trix.toml")).unwrap();
+        let sub = repo.join("web");
+        std::fs::create_dir(&sub).unwrap();
+        let mut agent = crate::agent::test_agent(Kind::Custom);
+        agent.id = 7;
+        agent.name = "web".into();
+        app.agents.push(agent);
+
+        app.modal = Some(worktree_form(&repo, "old"));
+        let Some(Modal::New(f)) = &mut app.modal else { unreachable!() };
+        f.name_touched = false;
+        f.field = 1;
+        f.dir = TextInput::default();
+        app.handle(AppEvent::Paste(sub.display().to_string()));
+        let preview = draw_at(&mut app, 120, 30);
+        assert!(preview.contains("Create worktree · trix/web-2"), "{preview}");
+
+        // Another launch grabs the displayed name before Enter reaches the form.
+        let mut other = crate::agent::test_agent(Kind::Custom);
+        other.id = 8;
+        other.name = "web-2".into();
+        app.agents.push(other);
+        trust_key(&mut app, KeyCode::Enter);
+        trust_key(&mut app, KeyCode::Enter);
+        assert_eq!(app.agents.len(), 2);
+        assert!(!repo.join(".trix/worktrees").exists());
+        let revised = draw_at(&mut app, 120, 30);
+        assert!(revised.contains("Name taken · review") && revised.contains("Create worktree · trix/web-3"), "{revised}");
+        accept_changed_destination(&mut app);
+        trust_key(&mut app, KeyCode::Enter);
+        let launched = app.agents.last().unwrap();
+        assert_eq!(launched.name, "web-3");
+        assert_eq!(launched.cwd, repo.join(".trix/worktrees/web-3"));
+        assert_eq!(git_out(&launched.cwd, &["branch", "--show-current"]), "trix/web-3");
+        stop_all(&app);
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn pasted_worktree_name_survives_folder_edits_and_reuses_the_previewed_tree() {
+        crate::worktree::pretend_nobody();
+        let (mut app, repo) = repo_with_agent("preview-reuse", "demo");
+        let tree = app.agents[0].cwd.clone();
+        app.close(app.agents[0].id);
+        app.modal = Some(worktree_form(&repo, ""));
+        let Some(Modal::New(f)) = &mut app.modal else { unreachable!() };
+        f.field = 2;
+        f.name_touched = false;
+        app.handle(AppEvent::Paste("  Demo.lock  ".into()));
+        let Some(Modal::New(f)) = &mut app.modal else { unreachable!() };
+        f.field = 1;
+        f.dir = TextInput::default();
+        app.handle(AppEvent::Paste(tree.display().to_string()));
+        let preview = draw_at(&mut app, 120, 30);
+        assert!(preview.contains("Reuse worktree · trix/demo"), "{preview}");
+        trust_key(&mut app, KeyCode::Enter);
+        assert_eq!(last_name(&app), "Demo.lock");
+        assert_eq!(app.agents.last().unwrap().cwd, tree);
+        stop_all(&app);
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
     #[test]
     fn worktree_form_handles_missing_folders_without_empty_dirs() {
         let mut app = test_app();
         let repo = repo_with_setup("wt-missing-folder");
         // No .trix.toml trust prompt for this test.
         let _ = std::fs::remove_file(repo.join(".trix.toml"));
-        let enter = |app: &mut App| app.modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let enter = |app: &mut App| {
+            draw_at(app, 120, 30);
+            app.modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        };
         let error = |app: &App| match &app.modal {
             Some(Modal::New(f)) => f.error.clone(),
             _ => None,
@@ -7910,6 +8172,8 @@ mod tests {
             error: None,
             skip_setup: false,
             create: None,
+            preview: None,
+            review: None,
         }));
         enter(&mut app);
         assert!(app.modal.is_none(), "expected launch, got error: {:?}", error(&app));
@@ -7920,11 +8184,17 @@ mod tests {
         //    never offers to create an empty folder and never leaves one behind.
         let outside = std::env::temp_dir().join(format!("trix-wt-outside-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&outside);
+        let agent_count = app.agents.len();
         app.modal = Some(worktree_form(&outside, "nope"));
-        enter(&mut app);
-        assert!(error(&app).unwrap().contains("worktree needs an existing git repository"));
-        enter(&mut app);
-        assert!(!outside.exists(), "no empty directory created for worktree mode");
+        for _ in 0..2 {
+            enter(&mut app);
+            assert_eq!(app.agents.len(), agent_count, "a missing worktree folder must not launch an agent");
+            let Some(Modal::New(form)) = &app.modal else { panic!("the new agent form must stay open") };
+            assert!(form.worktree && form.create.is_none(), "no offer to create a plain folder");
+            assert_eq!(form.folders.resolve(&form.dir.text), outside);
+            assert!(!outside.exists(), "no empty directory created for worktree mode");
+            assert!(draw_at(&mut app, 120, 30).contains("Worktree needs an existing Git folder"));
+        }
 
         for a in &app.agents {
             a.shutdown();
@@ -7973,7 +8243,7 @@ mod tests {
             term.backend().buffer().content().iter().map(|cell|cell.symbol()).collect::<String>()
         };
         let screen=draw(&mut app,100,30);
-        assert!(screen.contains("Build a dashboard") && screen.contains("enter start planner"));
+        assert!(screen.contains("Build a dashboard") && screen.contains("enter review"));
         draw(&mut app,35,11);
         assert!(app.dialog_hidden.get());
         hit(&mut app,KeyCode::Enter,KeyModifiers::NONE);
@@ -8669,6 +8939,11 @@ mod tests {
         let Some(Modal::New(f)) = &mut app.modal else { panic!("no form") };
         f.kind = Kind::OpenCode;
         f.dir = TextInput::new("/nonexistent-folder");
+        // An Enter before the edited destination is drawn must do nothing.
+        key(&mut app, KeyCode::Enter);
+        assert!(matches!(&app.modal, Some(Modal::New(f)) if f.error.is_none() && f.create.is_none()));
+        let shown = draw_at(&mut app, 120, 30);
+        assert!(shown.contains("opencode ▸") && shown.contains("Direct edits in /nonexistent-folder") && shown.contains("enter launch"), "{shown}");
         key(&mut app, KeyCode::Enter);
         let Some(Modal::New(f)) = &app.modal else { panic!("the form stays open") };
         assert_eq!((f.kind, f.error.as_deref()), (Kind::OpenCode, Some("folder not found: /nonexistent-folder · enter again to create it")), "it tried to launch");
