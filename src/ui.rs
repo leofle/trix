@@ -201,6 +201,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     } else if app.modal.is_some() {
         backdrop(f.buffer_mut(), area, &t);
         let mut hits = Vec::new();
+        app.refresh_preview();
         modal(f, app, area, &t, &mut hits);
         app.hits.dialog = hits;
     } else if let Some((x, y)) = cursor {
@@ -1946,6 +1947,29 @@ fn chip_window(widths: &[usize], sel: usize, room: usize) -> (usize, usize) {
     (from, to.max(sel + 1))
 }
 
+/// The worktree branch and full path are one launch decision. Wrap the
+/// path by cell width without losing separators, spaces or the repo root.
+fn launch_details(form: &crate::app::NewForm, width: usize) -> (Vec<String>, bool) {
+    use crate::app::checkout::Destination;
+    let (title, path) = match form.destination() {
+        Some(Ok(Destination::Direct(path))) => ("Direct edits in".to_string(), path),
+        Some(Ok(Destination::Worktree { path, branch, reused })) => {
+            let action = if *reused { "Reuse worktree" } else { "Create worktree" };
+            (format!("{action} · {branch}"), path)
+        }
+        Some(Err(e)) => return (wrapped(std::slice::from_ref(e), width), false),
+        None => return (vec!["Checking worktree destination…".into()], false),
+    };
+    let path = tilde(path);
+    if path.chars().any(char::is_control) {
+        return (vec!["Cannot display this path · change folder".into()], false);
+    }
+    if !form.worktree && title.width() + 1 + path.width() <= width {
+        return (vec![format!("{title} {path}")], true);
+    }
+    (wrapped(&[title, path], width), true)
+}
+
 /// An open dialog. What in it can be clicked goes in `hits`.
 fn modal(f: &mut Frame, app: &App, area: Rect, t: &Theme, hits: &mut Vec<(Rect, DialogHit)>) {
     app.dialog_hidden.set(false);
@@ -2138,40 +2162,45 @@ fn modal(f: &mut Frame, app: &App, area: Rect, t: &Theme, hits: &mut Vec<(Rect, 
         Modal::New(form) => {
             // The kind row keeps the main kinds and "more ▸", so new kinds
             // don't widen it.
-            let r = centered(area, 72, 20);
+            let width = 72.min(area.width.saturating_sub(2)).saturating_sub(6) as usize;
+            let (mut details, ready) = launch_details(form, width);
+            if let Some(reason) = form.review {
+                let reason = match reason {
+                    crate::app::DestinationChange::NameTaken => "Name taken · review the new destination",
+                    crate::app::DestinationChange::CheckoutChanged => "Destination changed · review before launch",
+                };
+                details.insert(0, trunc(reason, width));
+            }
+            // Keep the complete destination above the footer, out of the folder
+            // list. Grow for long paths rather than clipping their leading root.
+            let n = NEW_FIELDS.len() as u16;
+            let needed = u16::try_from(details.len()).unwrap_or(u16::MAX);
+            let r = centered(area, 72, 20.max(needed.saturating_add(n + 3)));
             f.render_widget(Clear, r);
             let block = modal_block("New agent", t);
             let inner = block.inner(r);
             f.render_widget(block, r);
-            // The last row is the foot's. On a short terminal the fields give
-            // up the line above them, then the lines between them. If they
-            // still don't all fit, the ones around the active field show,
-            // and with no room at all, none do.
             let rows = Rows::new(inner, 2, true);
-            let n = NEW_FIELDS.len() as u16;
-            // Keep the launch summary below the folder dropdown. Preserve all
-            // fields before allocating space for setup and permission notes.
-            let summary = rows.body().saturating_sub(n).min(if form.kind.takes_prompts() { 4 } else { 1 });
+            let fits = width >= 24 && rows.body() >= needed.saturating_add(2);
+            let shown = if fits { needed } else { 0 };
+            let notes = if form.kind.takes_prompts() && fits { (rows.body() - shown).saturating_sub(n).min(3) } else { 0 };
+            let summary = shown + notes;
             let body = rows.body() - summary;
-            let width = rows.area.width as usize;
-            if summary > 0 {
-                let mode = if form.worktree { "Separate worktree from" } else { "Direct edits in" };
-                let dir = form.folders.resolve(&form.dir.text);
-                let path = trunc_start(&tilde(&dir), width.saturating_sub(mode.width() + 1));
-                let title = Span::styled(format!("{mode} {path}"), Style::new().fg(t.fg_bright).add_modifier(Modifier::BOLD));
-                f.render_widget(Paragraph::new(title), rows.at(body).unwrap());
+            for (i, line) in details.iter().take(shown as usize).enumerate() {
+                let title = Span::styled(line.as_str(), Style::new().fg(t.fg_bright).add_modifier(Modifier::BOLD));
+                f.render_widget(Paragraph::new(title), rows.at(body + i as u16).unwrap());
             }
-            if summary >= 2 {
+            if notes > 0 {
                 let note = "Auto may edit files or run commands without asking.";
-                f.render_widget(Paragraph::new(trunc(note, width)).style(Style::new().fg(t.fg)), rows.at(body + 1).unwrap());
+                f.render_widget(Paragraph::new(trunc(note, width)).style(Style::new().fg(t.fg)), rows.at(body + shown).unwrap());
             }
-            if summary >= 3 {
+            if notes >= 2 {
                 let via = crate::install::needs(form.kind).replace("curl", "vendor script");
                 let setup = format!("If missing, Trix installs via {via}.");
-                f.render_widget(Paragraph::new(trunc(&setup, width)).style(Style::new().fg(t.fg)), rows.at(body + 2).unwrap());
+                f.render_widget(Paragraph::new(trunc(&setup, width)).style(Style::new().fg(t.fg)), rows.at(body + shown + 1).unwrap());
             }
-            if summary >= 4 {
-                f.render_widget(Paragraph::new("Sign-in and provider charges may apply.").style(Style::new().fg(t.fg)), rows.at(body + 3).unwrap());
+            if notes >= 3 {
+                f.render_widget(Paragraph::new("Sign-in and provider charges may apply.").style(Style::new().fg(t.fg)), rows.at(body + shown + 2).unwrap());
             }
             let step = if body >= 2 * n - 1 { 2 } else { 1 };
             let pad = u16::from(body >= (n - 1) * step + 2);
@@ -2180,7 +2209,7 @@ fn modal(f: &mut Frame, app: &App, area: Rect, t: &Theme, hits: &mut Vec<(Rect, 
             // Broadcast's message does, so enter never launches unseen.
             let on_foot = fit == 0 && rows.foot().is_some();
             let fit = if on_foot { 1 } else { fit };
-            app.dialog_hidden.set(fit == 0);
+            app.dialog_hidden.set(!fits || !ready);
             // Scroll only as far as it takes to keep the active field in sight,
             // and never past the last field.
             let mut first = form.top.get().min(NEW_FIELDS.len().saturating_sub(fit));
@@ -2247,14 +2276,11 @@ fn modal(f: &mut Frame, app: &App, area: Rect, t: &Theme, hits: &mut Vec<(Rect, 
                     2 => input_spans(&form.name, active, "agent name", t, field_w),
                     3 => input_spans(&form.prompt, active, "optional first message", t, field_w),
                     4 => {
-                        let (dot, txt) = if form.worktree { ("●", "on · separate checkout on ") } else { ("○", "off · anyone here edits the same files") };
-                        let mut v = vec![
+                        let (dot, txt) = if form.worktree { ("●", "on · separate checkout") } else { ("○", "off · anyone here edits the same files") };
+                        let v = vec![
                             Span::styled(format!("{dot} "), Style::new().fg(if form.worktree { t.green } else { t.dim })),
                             Span::styled(txt, Style::new().fg(t.fg_bright)),
                         ];
-                        if form.worktree {
-                            v.push(Span::styled(format!("trix/{}", crate::app::worktree_name(&crate::app::slug(&form.name.text))), Style::new().fg(t.magenta)));
-                        }
                         (v, None)
                     }
                     _ => {
@@ -2292,8 +2318,15 @@ fn modal(f: &mut Frame, app: &App, area: Rect, t: &Theme, hits: &mut Vec<(Rect, 
                 border_note(f, r, false, "▼ more", t);
             }
             let foot_w = r.width.saturating_sub(4) as usize;
-            let foot = if let Some(e) = &form.error {
+            let foot = if !fits {
+                TLine::from(Span::styled(trunc("Resize to see destination", foot_w), Style::new().fg(t.accent)))
+            } else if let Some(e) = &form.error {
                 TLine::from(Span::styled(trunc(&format!("✕ {e}"), foot_w), Style::new().fg(t.red)))
+            } else if !ready && !picking {
+                let hint = if matches!(form.destination(), Some(Err(_))) { "enter retry · esc cancel" } else { "esc cancel" };
+                TLine::from(Span::styled(hint, Style::new().fg(t.fg)))
+            } else if form.review.is_some() && ready {
+                fit_hints(&[("tab", "accept destination")], &[], foot_w, true, t)
             } else if form.field == 1 {
                 // Short of room, pick goes first, then complete.
                 fit_hints(&[("tab", "complete"), ("↑↓", "pick"), ("enter", if picking { "choose" } else { "launch" })], &[1, 0], foot_w, true, t)
@@ -5596,12 +5629,13 @@ mod tests {
 
     #[test]
     fn launch_summary_tracks_the_folder_and_worktree_choice() {
+        let (_keep, main, _tree) = crate::review::tests::repo("launch-summary");
         for worktree in [false, true] {
             let text = dialog(|app| {
                 app.open_new();
                 let Some(Modal::New(form)) = &mut app.modal else { unreachable!() };
                 form.kind = Kind::Claude;
-                form.dir = TextInput::new("/srv/atlas");
+                form.dir = TextInput::new(if worktree { main.to_str().unwrap() } else { "/srv/atlas" });
                 form.worktree = worktree;
                 form.name = TextInput::new("demo.lock");
             }, 120, 30).join("\n");
@@ -5609,7 +5643,7 @@ mod tests {
                 assert!(text.contains(label), "{text}");
             }
             if worktree {
-                assert!(text.contains("Separate worktree from /srv/atlas") && text.contains("separate checkout on trix/demo "), "{text}");
+                assert!(text.contains("Create worktree · trix/demo ") && text.contains("separate checkout"), "{text}");
             } else {
                 assert!(text.contains("Direct edits in /srv/atlas") && text.contains("same files"), "{text}");
             }

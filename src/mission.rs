@@ -958,6 +958,53 @@ prompt="Build B"
     }
 
     #[test]
+    fn planner_preview_advances_only_over_drawn_lines_and_restarts_on_reflow() {
+        use crossterm::event::KeyCode as K;
+        let mut app = test_app();
+        app.missions.items.clear();
+        // A missing Git folder lets us observe submission without running a planner.
+        app.start_dir = "/nonexistent/trix-preview".into();
+        app.open_missions();
+        let draw = |app: &mut App, width| {
+            let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 19)).unwrap();
+            term.draw(|f| crate::ui::draw(f, app)).unwrap();
+            term.backend().buffer().content().iter().map(|cell| cell.symbol()).collect::<String>()
+        };
+        app.handle(AppEvent::Paste("review this goal ".repeat(200)));
+        app.missions_key(K::Enter.into());
+        assert!(draw(&mut app, 80).contains("lines 1–13"));
+        for _ in 0..10 {
+            app.missions_key(K::PageDown.into());
+        }
+        let second = draw(&mut app, 80);
+        assert!(second.contains("lines 14–26") && !second.contains("s start planner"), "{second}");
+        app.missions_key(K::Char('s').into());
+        assert!(draw(&mut app, 80).contains("Review mission"));
+        assert!(draw(&mut app, 60).contains("lines 1–13"));
+        for _ in 0..10 {
+            app.missions_key(K::Down.into());
+            if draw(&mut app, 60).contains("s start planner") {
+                break;
+            }
+        }
+        assert!(draw(&mut app, 60).contains("s start planner"));
+        app.missions_key(K::PageUp.into());
+        app.missions_key(K::Char('s').into());
+        assert!(draw(&mut app, 60).contains("↓ more"), "stale start key must not submit");
+        app.missions_key(K::PageDown.into());
+        assert!(draw(&mut app, 60).contains("s start planner"));
+        app.handle(AppEvent::Resize);
+        app.missions_key(K::Char('s').into());
+        assert!(draw(&mut app, 60).contains("s start planner"));
+        let mut held: crossterm::event::KeyEvent = K::Char('s').into();
+        held.kind = crossterm::event::KeyEventKind::Repeat;
+        app.handle(AppEvent::Key(held));
+        assert!(draw(&mut app, 60).contains("s start planner"), "a held key cannot start the planner");
+        app.missions_key(K::Char('s').into());
+        assert!(draw(&mut app, 60).contains("missions need a Git checkout"), "the displayed start action submits");
+    }
+
+    #[test]
     fn approval_waits_for_every_line_of_every_task_to_be_drawn() {
         use crossterm::event::KeyCode as K;
         let mut app = test_app();
@@ -987,9 +1034,17 @@ prompt="Build B"
         app.missions_key(K::Up.into());
         app.missions_key(K::Up.into());
         draw(&mut app);
+        let mut held: crossterm::event::KeyEvent = K::Char('a').into();
+        held.kind = crossterm::event::KeyEventKind::Repeat;
+        app.handle(AppEvent::Key(held));
+        assert!(!draw(&mut app).contains("enter confirm"), "a held approval key cannot advance to confirmation");
         app.missions_key(K::Char('a').into());
         let confirm = draw(&mut app);
         assert!(confirm.contains("enter confirm") && confirm.contains("more ↓"), "{confirm}");
+        held.code = K::Enter;
+        app.handle(AppEvent::Key(held));
+        assert!(draw(&mut app).contains("enter confirm"));
+        assert_eq!(app.missions.items[0].phase, Phase::Review);
     }
 
     #[test]

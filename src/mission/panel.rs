@@ -2,7 +2,7 @@ use super::*;
 use crate::app::{DialogHit, Modal, TextInput, View};
 use crate::theme::Theme;
 use crate::ui::{centered, input_spans, modal_block, trunc, wrap_words};
-use crossterm::event::{KeyCode as K, KeyEvent};
+use crossterm::event::{KeyCode as K, KeyEvent, KeyEventKind};
 use ratatui::{
     Frame,
     layout::{Margin, Rect},
@@ -34,7 +34,7 @@ enum Mode {
     Board,
     New,
     Confirm(Op),
-    Preview { op: Op, offset: Cell<usize>, last: Cell<bool> },
+    Preview { op: Op, offset: Cell<usize>, width: Cell<usize>, last: Cell<bool> },
     Budget(TextInput),
 }
 
@@ -130,7 +130,14 @@ impl App {
             self.modal = Some(Modal::Missions(p));
             return;
         }
-        if self.dialog_hidden.get() {
+        // Keep normal typing and scrolling repeatable, but require a fresh
+        // press to start, advance the approval review, or confirm a launch.
+        let repeated_action = key.kind == KeyEventKind::Repeat && match p.mode {
+            Mode::Preview { .. } => key.code == K::Char('s'),
+            Mode::Board => matches!(key.code, K::Char('a' | 'r' | 'x')),
+            _ => key.code == K::Enter,
+        };
+        if self.dialog_hidden.get() || repeated_action {
             self.modal = Some(Modal::Missions(p));
             return;
         }
@@ -142,7 +149,7 @@ impl App {
                 K::BackTab | K::Up => p.field = (p.field + 3) % 4,
                 K::Enter => match p.start() {
                     Ok(op) => {
-                        p.mode = Mode::Preview { op, offset: Cell::new(0), last: Cell::new(false) };
+                        p.mode = Mode::Preview { op, offset: Cell::new(0), width: Cell::new(0), last: Cell::new(false) };
                         self.dialog_hidden.set(true);
                     }
                     Err(e) => p.error = Some(e),
@@ -151,9 +158,21 @@ impl App {
                     p.fields[p.field].key(&key);
                 }
             },
-            Mode::Preview { op, offset, last } => match key.code {
-                K::PageUp | K::Up => offset.set(offset.get().saturating_sub(p.page.get())),
-                K::PageDown | K::Down if !last.get() => offset.set(offset.get() + p.page.get()),
+            Mode::Preview { op, offset, last, .. } => match key.code {
+                // One step per rendered page. A burst of keys must neither skip
+                // unread lines nor activate the previous page's start button.
+                K::PageUp | K::Up | K::PageDown | K::Down => {
+                    let next = if matches!(key.code, K::Up | K::PageUp) {
+                        offset.get().saturating_sub(p.page.get())
+                    } else if !last.get() {
+                        offset.get() + p.page.get()
+                    } else {
+                        offset.get()
+                    };
+                    if offset.replace(next) != next {
+                        self.dialog_hidden.set(true);
+                    }
+                }
                 K::Char('s') if last.get() => cmd = Some(op.clone()),
                 _ => {}
             },
@@ -291,7 +310,11 @@ pub fn draw(f: &mut Frame, app: &App, p: &Panel, area: Rect, t: &Theme, hits: &m
     let foot = line(inner.height - 1);
     let note = line(inner.height - 2);
     let mut actions = Vec::new();
-    if let Mode::Preview { op, offset, last } = &p.mode {
+    if let Mode::Preview { op, offset, width, last } = &p.mode {
+        // Line numbers refer to a specific wrapping width.
+        if width.replace(w) != w {
+            offset.set(0);
+        }
         let Op::Start { goal, agent, budget, parallel, cwd, .. } = op else { unreachable!() };
         let mut lines = wrap_words(&format!("Goal   {goal}"), w);
         lines.extend(crate::ui::wrapped(&[format!("Folder   {}", crate::hooks::printable(&crate::app::tilde(cwd)))], w));
