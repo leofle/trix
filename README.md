@@ -712,12 +712,13 @@ The sidebar size you pick with `alt+m`, and what `alt+c` chose, are kept separat
 | `alt+c` | compact sidebar: one-line cards instead of full ones that scroll (remembered) |
 | `shift+pgup/pgdn`, wheel | scrollback |
 | drag | select & copy (OSC 52, plus wl-copy or pbcopy) |
+| ctrl+click a web link | preview the destination of an HTTP or HTTPS URL or labeled terminal link (OSC 8). Press `o` to open it in the browser, `c` to copy the URL, or `esc` to cancel |
 | `alt+,` | settings: theme, sidebar, notifications, sounds |
 | `alt+$` | spend: this month (or earlier ones) by model |
 | `alt+?` | all keys |
 | `alt+q` | quit (stops every agent) |
 
-The keys in the bottom bar are buttons too: click one to do what it says.
+Click a boxed key or its label in the bottom bar to run that action. The plain `alt+1…9` hint is keyboard-only. To jump with the mouse, click an agent in the sidebar.
 
 Every other key goes straight to the focused agent, including `shift+enter` for a newline in the Claude and Codex composers.
 

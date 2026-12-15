@@ -326,6 +326,8 @@ pub enum Modal {
     DeleteProject { plan: crate::project::delete::Plan, input: TextInput },
     NewProject { base: PathBuf, fields: [TextInput; 2], field: usize },
     Search(Search),
+    /// The destination of a Ctrl+click, including links with a different label.
+    Link(String, usize),
     Broadcast(TextInput, BroadcastTarget),
     Rename(u32, TextInput),
     /// The last number in these four is the active button (`Buttons`).
@@ -488,6 +490,7 @@ pub struct Toast {
 /// Screen regions from the last frame, for mouse hit-testing.
 #[derive(Default)]
 pub struct HitMap {
+    pub area: Rect,
     pub cards: Vec<(Rect, u32)>,
     pub panes: Vec<(Rect, u32)>,
     /// Each pane's title row: its top border, where its name is.
@@ -574,6 +577,7 @@ struct Left {
 pub const RESTORE_BUTTONS: [(&str, &str); 3] = [("y", "restore"), ("n", "start fresh"), ("esc", "later")];
 pub const TRUST_BUTTONS: [(&str, &str); 3] = [("y", "trust and run"), ("n", "not this time"), ("esc", "back")];
 pub const UPDATE_BUTTONS: [(&str, &str); 3] = [("y", "update"), ("s", "skip this version"), ("esc", "later")];
+pub const LINK_BUTTONS: [(&str, &str); 3] = [("o", "open"), ("c", "copy"), ("esc", "cancel")];
 
 struct Drag {
     agent: u32,
@@ -790,7 +794,7 @@ impl App {
             notices: Vec::new(),
             next_id: 1,
             toast: None,
-            hits: HitMap::default(),
+            hits: HitMap { area: Rect::new(0, 0, 80, 24), ..Default::default() },
             quit: false,
             detach: false,
             switch_project: None,
@@ -942,6 +946,7 @@ impl App {
 
     /// A terminal attached: it starts from a blank screen and its own folder.
     pub fn on_attach(&mut self, cwd: PathBuf) {
+        self.hits = HitMap::default();
         self.clock.attached(std::time::SystemTime::now());
         if cwd.is_dir() {
             self.start_dir = cwd;
@@ -2795,6 +2800,8 @@ impl App {
             AppEvent::Mouse(m) => self.on_mouse(m),
             AppEvent::Paste(s) => self.on_paste(s),
             AppEvent::Resize => {
+                // Input can arrive in the same batch, before the next draw.
+                self.hits = HitMap::default();
                 self.resize_pending = false;
                 self.dirty = true;
             }
@@ -3337,6 +3344,9 @@ impl App {
     }
 
     fn on_paste(&mut self, s: String) {
+        if crate::ui::resize_needed(self).is_some() {
+            return;
+        }
         if let Some(m) = &mut self.modal {
             match m {
                 Modal::New(f) => {
@@ -3356,6 +3366,12 @@ impl App {
                 Modal::DeleteProject { input, .. } => input.insert(s.lines().next().unwrap_or("")),
                 Modal::NewProject { fields, field, .. } => fields[*field].insert(s.lines().next().unwrap_or("")),
                 Modal::Broadcast(t, _) | Modal::Rename(_, t) => t.insert(&s.replace('\n', " ")),
+                Modal::Review(r) => {
+                    use crate::review::Mode;
+                    if let Mode::Note(t) | Mode::Commit(t) = &mut r.mode {
+                        t.insert(&s.replace("\r\n", "\n").replace(['\r', '\n'], " "));
+                    }
+                }
                 Modal::Search(q) => {
                     q.input.insert(s.lines().next().unwrap_or(""));
                     self.search_changed();
@@ -3675,7 +3691,7 @@ impl App {
         let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
         match (hit, &mut self.modal) {
             (DialogHit::Key(code), _) => self.modal_key(press(code)),
-            (DialogHit::Button(i), Some(Modal::ConfirmClose(_, sel) | Modal::ConfirmCloseMany(_, sel) | Modal::ConfirmQuit(sel) | Modal::Restore(sel))) => {
+            (DialogHit::Button(i), Some(Modal::ConfirmClose(_, sel) | Modal::ConfirmCloseMany(_, sel) | Modal::ConfirmQuit(sel) | Modal::Restore(sel) | Modal::Link(_, sel))) => {
                 *sel = i;
                 self.modal_key(press(KeyCode::Enter));
             }
@@ -3736,6 +3752,9 @@ impl App {
     }
 
     fn modal_key(&mut self, k: KeyEvent) {
+        if k.code != KeyCode::Esc && crate::ui::resize_needed(self).is_some() {
+            return;
+        }
         if matches!(self.modal, Some(Modal::Missions(_))) {
             self.missions_key(k);
             return;
@@ -3882,6 +3901,34 @@ impl App {
                 }
                 self.modal = Some(Modal::New(form));
                 self.launch_form();
+            }
+            Modal::Link(_, _) if self.hits.dialog.is_empty() => {}
+            Modal::Link(url, sel) => {
+                let pick = match k.code {
+                    KeyCode::Char('o') => 0,
+                    KeyCode::Char('c') if k.modifiers.is_empty() => 1,
+                    KeyCode::Enter => *sel,
+                    _ => {
+                        if let Some(to) = move_button(*sel, LINK_BUTTONS.len(), k.code) {
+                            *sel = to;
+                        }
+                        return;
+                    }
+                };
+                match pick {
+                    0 => {
+                        if let Err(e) = crate::platform::open_url(url) {
+                            self.toast(format!("couldn't open link: {e}"), ToastKind::Bad);
+                            return;
+                        }
+                    }
+                    1 => {
+                        copy_to_clipboard(&self.out, url);
+                        self.toast("copied link", ToastKind::Good);
+                    }
+                    _ => {}
+                }
+                self.modal = None;
             }
             Modal::Update(_) if self.dialog_hidden.get() => {}
             Modal::Update(ask) => {
@@ -4391,8 +4438,8 @@ impl App {
         let dialog = self.hits.dialog.iter().find(|(r, _)| inside(r)).map(|&(_, h)| h);
         let Some(Modal::Review(r)) = &mut self.modal else { return };
         match m.kind {
-            MouseEventKind::ScrollDown => r.step(3),
-            MouseEventKind::ScrollUp => r.step(-3),
+            MouseEventKind::ScrollDown if matches!(r.mode, crate::review::Mode::Browse) => r.step(3),
+            MouseEventKind::ScrollUp if matches!(r.mode, crate::review::Mode::Browse) => r.step(-3),
             MouseEventKind::Down(MouseButton::Left) => {
                 if let (crate::review::Mode::Confirm(_, sel), Some(DialogHit::Button(b))) = (&mut r.mode, dialog) {
                     *sel = b;
@@ -4570,6 +4617,9 @@ impl App {
             self.dirty = true;
             return;
         }
+        if crate::ui::resize_needed(self).is_some() {
+            return;
+        }
         if let Some(Modal::Menu(menu)) = self.modal {
             self.menu_mouse(menu, m);
             return;
@@ -4675,6 +4725,15 @@ impl App {
                     let a = &self.agents[i];
                     let mut t = a.term.lock();
                     let p = viewport_point(&t, r, x, y);
+                    if m.modifiers.contains(KeyModifiers::CONTROL)
+                        && let Some(url) = search::link_at(&t, p)
+                    {
+                        self.drag = None;
+                        self.hits.dialog.clear();
+                        self.modal = Some(Modal::Link(url, 0));
+                        self.dirty = true;
+                        return;
+                    }
                     t.selection = Some(Selection::new(SelectionType::Simple, p, Side::Left));
                     self.drag = Some(Drag { agent: id, origin: r, moved: false });
                     self.dirty = true;
@@ -5860,6 +5919,70 @@ mod tests {
         for c in text.chars() {
             hit(app, KeyCode::Char(c), KeyModifiers::NONE);
         }
+    }
+
+    fn draw_at(app: &mut App, w: u16, h: u16) -> String {
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+        term.draw(|f| crate::ui::draw(f, app)).unwrap();
+        term.backend().buffer().content().iter().map(|cell| cell.symbol()).collect()
+    }
+
+    #[test]
+    fn review_cannot_commit_while_hidden_and_keeps_a_visible_draft() {
+        use crate::review::Mode;
+        let (mut app, _rx, _keep, _wt) = review_app("hidden-review");
+        assert!(draw_at(&mut app, 80, 8).contains("Resize to at least"));
+        typed(&mut app, "Chidden subject");
+        tap(&mut app, KeyCode::Enter);
+        assert!(matches!(review_of(&app).mode, Mode::Browse));
+        assert!(review_of(&app).busy.is_none());
+
+        draw_at(&mut app, 80, 24);
+        typed(&mut app, "Cvisible");
+        assert!(draw_at(&mut app, 40, 12).contains("commit message › visible"));
+        app.handle(AppEvent::Resize);
+        tap(&mut app, KeyCode::Enter); // Before the first short frame.
+        for (w, h) in [(80, 8), (80, 11), (18, 24)] {
+            draw_at(&mut app, w, h);
+            app.handle(AppEvent::Paste("hidden".into()));
+            tap(&mut app, KeyCode::Enter);
+            assert!(review_of(&app).busy.is_none());
+            assert!(matches!(&review_of(&app).mode, Mode::Commit(t) if t.text == "visible"));
+        }
+        assert!(draw_at(&mut app, 80, 24).contains("commit message › visible"));
+        draw_at(&mut app, 80, 8);
+        tap(&mut app, KeyCode::Esc);
+        tap(&mut app, KeyCode::Esc);
+        assert!(app.modal.is_none());
+    }
+
+    #[test]
+    fn review_wheel_moves_only_while_browsing_and_pastes_edit_at_the_cursor() {
+        let (mut app, _rx, _keep, _wt) = review_app("wheel-and-paste");
+        let wheel = |app: &mut App, kind| app.handle(AppEvent::Mouse(MouseEvent {
+            kind, column: 52, row: 10, modifiers: KeyModifiers::NONE,
+        }));
+        draw_at(&mut app, 100, 28);
+        wheel(&mut app, MouseEventKind::ScrollDown);
+        assert_eq!(review_of(&app).cursor, 3);
+        tap(&mut app, KeyCode::Enter);
+        typed(&mut app, "existing line note");
+        wheel(&mut app, MouseEventKind::ScrollUp);
+        tap(&mut app, KeyCode::Enter);
+        tap(&mut app, KeyCode::Home);
+        tap(&mut app, KeyCode::Enter);
+        typed(&mut app, "file!");
+        tap(&mut app, KeyCode::Left);
+        app.handle(AppEvent::Paste(" café\r\nnote".into()));
+        wheel(&mut app, MouseEventKind::ScrollDown);
+        tap(&mut app, KeyCode::Enter);
+        let r = review_of(&app);
+        assert_eq!(r.note_at(0).unwrap().body, "file café note!");
+        assert_eq!(r.note_at(3).unwrap().body, "existing line note");
+        typed(&mut app, "Cfix-!");
+        tap(&mut app, KeyCode::Left);
+        app.handle(AppEvent::Paste("commit\nsubject".into()));
+        assert!(draw_at(&mut app, 100, 28).contains("commit message › fix-commit subject!"));
     }
 
     #[test]
@@ -7886,6 +8009,34 @@ mod tests {
     }
 
     #[test]
+    fn search_needs_a_visible_query_and_result_before_jumping() {
+        let mut app = menu_app();
+        app.focus = 1;
+        let agent = &app.agents[0];
+        let hits = {
+            let mut term = agent.term.lock();
+            let mut p: alacritty_terminal::vte::ansi::Processor = alacritty_terminal::vte::ansi::Processor::new();
+            p.advance(&mut *term, b"target line");
+            search::search_term(&term, agent.id, "target", 1)
+        };
+        assert_eq!(hits.len(), 1);
+        app.modal = Some(Modal::Search(Search { input: TextInput::new("target"), hits, agents: 1, ..Default::default() }));
+        for h in [8, 9] {
+            assert!(draw_at(&mut app, 80, h).contains("Resize to at least"));
+            app.handle(AppEvent::Paste("hidden".into()));
+            tap(&mut app, KeyCode::Enter);
+            assert_eq!(app.focus, 1);
+            assert!(matches!(&app.modal, Some(Modal::Search(s)) if s.input.text == "target" && !s.jump_pending));
+            assert!(app.hits.dialog.is_empty());
+        }
+        let shown = draw_at(&mut app, 80, 10);
+        assert!(shown.contains("› target") && shown.contains("target line"));
+        tap(&mut app, KeyCode::Enter);
+        assert_eq!(app.focus, 0);
+        assert!(app.modal.is_none());
+    }
+
+    #[test]
     fn enter_waits_for_the_current_scan_and_ignores_a_stale_result() {
         let mut app = test_app();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -8276,6 +8427,29 @@ mod tests {
     fn picked(app: &App) -> Option<(String, usize)> {
         let p = settings_of(app)?.picker.as_ref()?;
         Some((p.choices[p.sel].name.clone(), p.current))
+    }
+
+    #[test]
+    fn short_settings_show_the_selected_row_or_block_changes() {
+        let mut app = test_app();
+        alt(&mut app, ',');
+        draw_at(&mut app, 80, 24);
+        assert!(draw_at(&mut app, 80, 8).contains("Resize to at least"));
+        for _ in 0..5 {
+            tap(&mut app, KeyCode::Down);
+        }
+        tap(&mut app, KeyCode::Right);
+        assert!(!app.config.ui.nerd_font && !app.config_path.exists());
+        assert!(app.hits.settings_rows.is_empty());
+        for row in Row::ALL {
+            draw_at(&mut app, 80, 9);
+            assert_eq!(app.hits.settings_rows.len(), 1);
+            assert_eq!(Row::ALL[app.hits.settings_rows[0].1], row);
+            tap(&mut app, KeyCode::Down);
+        }
+        draw_at(&mut app, 80, 8);
+        tap(&mut app, KeyCode::Esc);
+        assert!(app.modal.is_none());
     }
 
     #[test]

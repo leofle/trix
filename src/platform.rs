@@ -810,6 +810,12 @@ pub fn run(argv: &[String], env: &[(&str, String)], input: Vec<u8>) -> std::io::
     Ok(())
 }
 
+/// Hand a confirmed web link to the desktop as one argument, without a shell.
+pub fn open_url(url: &str) -> std::io::Result<()> {
+    let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    run(&[opener.into(), url.into()], &[], Vec::new())
+}
+
 /// Put text on the system clipboard, for terminals that ignore OSC 52.
 pub fn copy(text: &str) {
     // Tests copy too: never over what the person running them copied.
