@@ -120,23 +120,33 @@ pub fn link_at<T>(term: &Term<T>, mut p: Point) -> Option<String> {
 
     let (line, _) = logical_ending_at(term, term.line_search_right(p).line.0);
     let at = line.points.iter().position(|&point| point == p)?;
-    let boundary = |c: &char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | '`' | '│');
+    let boundary = |c: &char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '`' | '│');
     let left = line.chars[..at].iter().rposition(boundary).map_or(0, |i| i + 1);
     let right = line.chars[at..].iter().position(boundary).map_or(line.chars.len(), |i| at + i);
-    let first = left + line.chars[left..right].iter().take_while(|c| matches!(c, '(' | '[' | '{')).count();
-    let word: String = line.chars[first..right].iter().collect();
+    let word: String = line.chars[left..right].iter().collect();
+    // In raw Markdown the label may share the word with the destination.
+    // Leave a ]( inside the URL itself alone.
+    let target = match word.split_once("](") {
+        Some((label, dest)) if !label.contains("://") => dest,
+        _ => word.as_str(),
+    };
+    let target = target.trim_start_matches(['(', '[', '{', '\'']);
+    let first = right - target.chars().count();
     // Drop surrounding punctuation, keeping balanced parentheses and IPv6 hosts.
-    let mut url = word.trim_end_matches(['.', ',', ';', ':', '!', '?']);
+    let mut url = target.trim_end_matches(['.', ',', ';', ':', '!', '?', '\'']);
     for (open, close) in [('(', ')'), ('[', ']'), ('{', '}')] {
         if url.ends_with(close) && url.matches(close).count() > url.matches(open).count() {
             url = &url[..url.len() - 1];
         }
     }
     let end = first + url.chars().count();
-    if !(first..end).contains(&at) || !web_url(url) || line.points[first..end].iter().any(|&p| grid[p].flags.contains(Flags::HIDDEN)) {
+    if !(first..end).contains(&at) || line.points[first..end].iter().any(|&p| grid[p].flags.contains(Flags::HIDDEN)) {
         return None;
     }
-    Some(url.to_owned())
+    // The search index has one base character per cell. Read the actual
+    // target from those cells so combining marks survive unchanged.
+    let url = term.bounds_to_string(line.points[first], line.points[end - 1]);
+    web_url(&url).then_some(url)
 }
 
 fn web_url(url: &str) -> bool {
@@ -322,6 +332,42 @@ mod tests {
         assert!(at(0, 3).is_none());
         assert!(at(2, 0).is_none());
         assert_eq!(at(3, 2).as_deref(), Some("http://[::1]:80"));
+    }
+
+    #[test]
+    fn plain_links_keep_internal_apostrophes() {
+        let url = "https://example.com/O'Reilly";
+        for text in [url.to_owned(), format!("'{url}'.")] {
+            let t = term(50, 4, &text);
+            let start = text.find(url).unwrap();
+            for col in start..start + url.len() {
+                assert_eq!(link_at(&t, Point::new(Line(0), Column(col))).as_deref(), Some(url), "{text} at {col}");
+            }
+        }
+    }
+
+    #[test]
+    fn markdown_links_exclude_the_label_and_outer_parentheses() {
+        for (label, url) in [("Docs", "https://example.com/docs"), ("Read more", "http://example.com/a(b)")] {
+            let text = format!("[{label}]({url})");
+            let t = term(50, 4, &text);
+            let start = text.find(url).unwrap();
+            for col in 0..text.len() {
+                let expected = (start..start + url.len()).contains(&col).then_some(url);
+                assert_eq!(link_at(&t, Point::new(Line(0), Column(col))).as_deref(), expected, "{text} at {col}");
+            }
+        }
+    }
+
+    #[test]
+    fn plain_links_keep_combining_marks_across_soft_wraps() {
+        let url = "https://example.com/cafe\u{301}";
+        let t = term(15, 4, url);
+        for p in [Point::new(Line(0), Column(4)), Point::new(Line(1), Column(8))] {
+            assert_eq!(link_at(&t, p).as_deref(), Some(url));
+        }
+        let t = term(50, 4, "https://example.com/cafe\u{301}/menu");
+        assert_eq!(link_at(&t, Point::new(Line(0), Column(28))).as_deref(), Some("https://example.com/cafe\u{301}/menu"));
     }
 
     #[test]
