@@ -100,6 +100,53 @@ fn logical_ending_at<T>(term: &Term<T>, last: i32) -> (Logical, i32) {
     (l, first)
 }
 
+/// A Ctrl+click follows an OSC 8 target in preference to its visible label.
+/// For plain text, find the URL across soft wraps using the same cell mapping
+/// as scrollback search. Never pass other URI schemes to the desktop opener.
+pub fn link_at<T>(term: &Term<T>, mut p: Point) -> Option<String> {
+    let grid = term.grid();
+    if p.line < grid.topmost_line() || p.line > grid.bottommost_line() || p.column >= grid.columns() {
+        return None;
+    }
+    if grid[p].flags.contains(Flags::WIDE_CHAR_SPACER) && p.column.0 > 0 {
+        p.column.0 -= 1;
+    }
+    if grid[p].flags.contains(Flags::HIDDEN) {
+        return None;
+    }
+    if let Some(link) = grid[p].hyperlink() {
+        return web_url(link.uri()).then(|| link.uri().to_owned());
+    }
+
+    let (line, _) = logical_ending_at(term, term.line_search_right(p).line.0);
+    let at = line.points.iter().position(|&point| point == p)?;
+    let boundary = |c: &char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | '`' | '│');
+    let left = line.chars[..at].iter().rposition(boundary).map_or(0, |i| i + 1);
+    let right = line.chars[at..].iter().position(boundary).map_or(line.chars.len(), |i| at + i);
+    let first = left + line.chars[left..right].iter().take_while(|c| matches!(c, '(' | '[' | '{')).count();
+    let word: String = line.chars[first..right].iter().collect();
+    // Drop surrounding punctuation, keeping balanced parentheses and IPv6 hosts.
+    let mut url = word.trim_end_matches(['.', ',', ';', ':', '!', '?']);
+    for (open, close) in [('(', ')'), ('[', ']'), ('{', '}')] {
+        if url.ends_with(close) && url.matches(close).count() > url.matches(open).count() {
+            url = &url[..url.len() - 1];
+        }
+    }
+    let end = first + url.chars().count();
+    if !(first..end).contains(&at) || !web_url(url) || line.points[first..end].iter().any(|&p| grid[p].flags.contains(Flags::HIDDEN)) {
+        return None;
+    }
+    Some(url.to_owned())
+}
+
+fn web_url(url: &str) -> bool {
+    let Some((scheme, rest)) = url.split_once("://") else { return false };
+    (scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
+        && !rest.is_empty() && !rest.starts_with(['/', '?', '#'])
+        && url.len() <= 8192
+        && !url.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '\\' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+}
+
 /// The last `n` logical lines of a terminal (scrollback and screen), oldest
 /// first, without the blank rows below the last output.
 pub fn tail<T>(term: &Term<T>, n: usize) -> Vec<String> {
@@ -264,6 +311,26 @@ mod tests {
     fn feed(t: &mut Term<VoidListener>, output: &str) {
         let mut p: Processor = Processor::new();
         p.advance(t, output.replace('\n', "\r\n").as_bytes());
+    }
+
+    #[test]
+    fn links_follow_soft_wraps_and_respect_cell_boundaries() {
+        let t = term(14, 8, "猫 (https://example.com/a(b)).\nhttp://[::1]:80\n");
+        let at = |row, col| link_at(&t, Point::new(Line(row), Column(col)));
+        assert_eq!(at(0, 4).as_deref(), Some("https://example.com/a(b)"));
+        assert_eq!(at(1, 3), at(0, 4));
+        assert!(at(0, 3).is_none());
+        assert!(at(2, 0).is_none());
+        assert_eq!(at(3, 2).as_deref(), Some("http://[::1]:80"));
+    }
+
+    #[test]
+    fn only_web_targets_are_offered_even_when_an_osc8_label_looks_like_a_url() {
+        for url in ["file:///tmp/a", "javascript:alert(1)", "https://", "https://foo bar", "https://host/\u{202e}abc"] {
+            assert!(!web_url(url));
+        }
+        let t = term(50, 4, "\x1b]8;;file:///tmp/test\x07https://example.com\x1b]8;;\x07");
+        assert!(link_at(&t, Point::new(Line(0), Column(7))).is_none());
     }
 
     #[test]

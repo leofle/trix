@@ -121,10 +121,25 @@ fn elapsed(a: &Agent) -> Duration {
     }
 }
 
+/// Use the same limits for drawing and input, even when the key opening
+/// the dialog and the next key arrive together, before we draw it.
+pub(crate) fn resize_needed(app: &App) -> Option<(&'static str, u16, u16)> {
+    let (name, w, h) = match app.modal.as_ref()? {
+        // Two diff rows (the cursor and its note), and the commit instructions.
+        Modal::Review(_) => ("Review", 40, 12),
+        // Query, at least one result including its snippet, and the keys.
+        Modal::Search(_) => ("Search", 44, 10),
+        // At least the selected row, with room for its label and value.
+        Modal::Settings(_) => ("Settings", 44, 9),
+        _ => return None,
+    };
+    (app.hits.area.width < w || app.hits.area.height < h).then_some((name, w, h))
+}
+
 pub fn draw(f: &mut Frame, app: &mut App) {
     let area = f.area();
     let t = app.theme.clone();
-    app.hits = Default::default();
+    app.hits = crate::app::HitMap { area, ..Default::default() };
     // Painting the panes, paint the space around them too: nothing is left
     // in the terminal's own colors.
     if app.paints_panes() {
@@ -163,7 +178,13 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     };
     (app.hits.hints, app.hits.esc) = bottom_bar(f, app, bottom, &t);
 
-    if let Some(Modal::Menu(m)) = app.modal {
+    if let Some((name, w, h)) = resize_needed(app) {
+        backdrop(f.buffer_mut(), area, &t);
+        let hint = if area.width >= 30 { format!("Resize to at least {w}×{h}") } else { format!("Resize {w}×{h}") };
+        let r = centered(area, hint.width() as u16 + 6, 3);
+        f.render_widget(Clear, r);
+        f.render_widget(Paragraph::new(hint).alignment(Alignment::Center).block(modal_block(name, &t)), r);
+    } else if let Some(Modal::Menu(m)) = app.modal {
         // A menu floats over the workspace without dimming it.
         agent_menu(f, app, m, area, &t);
     } else if let Some(Modal::Settings(s)) = &app.modal {
@@ -396,7 +417,7 @@ fn bottom_bar(f: &mut Frame, app: &App, area: Rect, t: &Theme) -> (Vec<(Rect, Ac
             [
                 (Action::New, "new"),
                 (Action::Attention, "attention"),
-                (Action::Jump, "jump"),
+                (Action::Jump, "to jump"),
                 (Action::Grid, "grid"),
                 (Action::Projects, "projects"),
                 (Action::Missions, "missions"),
@@ -409,7 +430,7 @@ fn bottom_bar(f: &mut Frame, app: &App, area: Rect, t: &Theme) -> (Vec<(Rect, Ac
             .collect()
         };
         // An action with no key has nothing to hint at.
-        shown.into_iter().filter_map(|(a, l)| Some((app.config.keys.label(a)?, l, Some(a).filter(|&a| a != Action::Jump)))).collect()
+        shown.into_iter().filter_map(|(a, l)| Some((app.config.keys.label(a)?, l, Some(a)))).collect()
     };
     // A toast sits at the right: the hints stop two cells short of it.
     let toast = app.toast.as_ref().map(|toast| {
@@ -434,7 +455,13 @@ fn bottom_bar(f: &mut Frame, app: &App, area: Rect, t: &Theme) -> (Vec<(Rect, Ac
     let mut esc = None;
     let mut x = area.x + 1;
     for (k, l, action) in hints {
-        let (k, l) = (key(&k), lab(&l));
+        // Jump needs a digit. Show it as plain text, without a button.
+        let k = if action == Some(Action::Jump) {
+            Span::styled(format!(" {k}"), Style::new().fg(t.dim))
+        } else {
+            key(&k)
+        };
+        let l = lab(&l);
         // The button is the key and its word, not the gap after them.
         let w = (k.width() + l.width()).saturating_sub(2) as u16;
         // A key without its word says nothing: on a narrow terminal, stop at
@@ -445,10 +472,10 @@ fn bottom_bar(f: &mut Frame, app: &App, area: Rect, t: &Theme) -> (Vec<(Rect, Ac
         if x < area.right() {
             let r = Rect { x, y: area.y, width: w.min(area.right() - x), height: 1 };
             match action {
+                Some(Action::Jump) => {}
                 Some(a) => buttons.push((r, a)),
                 // With something open, the only hint is its esc.
-                None if app.modal.is_some() => esc = Some(r),
-                None => {}
+                None => esc = Some(r),
             }
         }
         x = x.saturating_add(w + 2);
@@ -1595,7 +1622,7 @@ fn render_term(buf: &mut Buffer, area: Rect, a: &Agent, t: &Theme, palette: Opti
         if fl.contains(Flags::ITALIC) {
             m |= Modifier::ITALIC;
         }
-        if fl.intersects(Flags::ALL_UNDERLINES) {
+        if fl.intersects(Flags::ALL_UNDERLINES) || cell.hyperlink().is_some() {
             m |= Modifier::UNDERLINED;
         }
         if fl.contains(Flags::STRIKEOUT) {
@@ -2025,6 +2052,25 @@ fn modal(f: &mut Frame, app: &App, area: Rect, t: &Theme, hits: &mut Vec<(Rect, 
             }
         }
         Modal::Search(s) => search_box(f, app, s, area, t, hits),
+        Modal::Link(url, sel) => {
+            use crate::app::LINK_BUTTONS;
+            let w = url.width().max(buttons_width(&LINK_BUTTONS)) as u16 + 6;
+            let rows = wrapped(std::slice::from_ref(url), w.min(area.width.saturating_sub(2)).saturating_sub(4) as usize);
+            let r = centered(area, w, rows.len() as u16 + 5);
+            f.render_widget(Clear, r);
+            let block = modal_block("Open link in browser?", t);
+            let inner = block.inner(r);
+            f.render_widget(block, r);
+            // Only offer to open a destination the user can read in full.
+            if inner.height < rows.len() as u16 + 2 || (inner.width as usize) < buttons_width(&LINK_BUTTONS) {
+                f.render_widget(Paragraph::new("Resize to see the link").alignment(Alignment::Center), inner);
+                return;
+            }
+            let body = Rect { x: inner.x + 1, width: inner.width - 2, y: inner.y + 1, height: rows.len() as u16 };
+            f.render_widget(Paragraph::new(rows.join("\n")).style(Style::new().fg(t.fg_bright)), body);
+            let row = Rect { y: inner.bottom() - 1, height: 1, ..inner };
+            buttons(f, row, t, &LINK_BUTTONS, *sel, t.green, hits);
+        }
         Modal::New(form) => {
             // The kind row keeps the main kinds and "more ▸", so new kinds
             // don't widen it.
@@ -2543,10 +2589,6 @@ fn search_box(f: &mut Frame, app: &App, s: &Search, area: Rect, t: &Theme, hits:
     let inner = block.inner(r);
     f.render_widget(block, r);
     let inner = Rect { x: inner.x + 2, y: inner.y + 1, width: inner.width.saturating_sub(4), height: inner.height.saturating_sub(1) };
-    if inner.height < 4 || inner.width < 20 {
-        return;
-    }
-
     // Query, and the count on the right.
     let searching = s.pending.is_some() || app.search_due.is_some();
     let count = match (s.input.text.trim().is_empty(), s.hits.len()) {
@@ -2734,9 +2776,6 @@ fn review(f: &mut Frame, app: &mut App, area: Rect, t: &Theme) {
     // Edge to edge between the bars: a margin would show the pane's own
     // border beside the review's, a second edge.
     let r = Rect { x: area.x, y: area.y + 1, width: area.width, height: area.height.saturating_sub(2) };
-    if r.width < 20 || r.height < 8 {
-        return;
-    }
     f.render_widget(Clear, r);
     let name = app.agents.iter().find(|a| a.id == rv.agent).map(|a| a.name.clone()).unwrap_or_default();
     let title = if name.is_empty() { "Review".to_string() } else { format!("Review · {name}") };
@@ -3049,7 +3088,7 @@ fn settings_list(f: &mut Frame, app: &App, s: &Settings, area: Rect, t: &Theme, 
     let at = lines.iter().position(|&l| l == SettingsLine::Row(sel)).unwrap_or(0);
     // Up to the heading over the first one, so the list starts with it.
     let start = match window(at, lines.len(), fit) {
-        1 if matches!(lines[0], SettingsLine::Heading(_)) => 0,
+        1 if at < fit && matches!(lines[0], SettingsLine::Heading(_)) => 0,
         n => n,
     };
     // Notifications that never come have no way to come; a theme that's
@@ -3254,6 +3293,7 @@ fn help(f: &mut Frame, app: &App, area: Rect, t: &Theme) {
         (k(Action::Menu), "menu · or right-click"),
         (k(Action::Select), "select · or alt+click"),
         ("enter".into(), "restart an exited agent"),
+        ("wheel".into(), "scroll · click focus"),
     ];
     let right: Vec<(String, &str)> = vec![
         (String::new(), "VIEW"),
@@ -3264,8 +3304,8 @@ fn help(f: &mut Frame, app: &App, area: Rect, t: &Theme) {
         (k(Action::MiniSidebar), "mini sidebar"),
         (k(Action::Compact), "compact sidebar cards"),
         ("shift+pgup".into(), "scroll back"),
-        ("wheel".into(), "scroll · click focus"),
         ("drag".into(), "select & copy"),
+        ("ctrl+click".into(), "open or copy link"),
         ("shift+enter".into(), "newline to agent"),
         (k(Action::Spend), "spend · month, by model"),
         (k(Action::Settings), "settings · theme, sounds"),
@@ -3488,9 +3528,8 @@ mod tests {
         for l in &lines[1..29] {
             assert!(!l.contains("╮╮") && !l.contains("││") && !l.ends_with("│ │"), "a second edge: {l:?}");
         }
-        // Too small a window draws nothing rather than a broken panel.
-        let lines = dialog(open(|_| {}), 18, 6);
-        assert!(!lines.join("").contains("Review"));
+        let lines = dialog(open(|_| {}), 80, 8);
+        assert!(lines.join("").contains("Resize to at least 40×12"));
     }
 
     /// The rows from a dialog's top border to its bottom one, and the rest.
@@ -5167,6 +5206,44 @@ mod tests {
         assert_eq!(trunc_start("~/a/b", 10), "~/a/b");
         assert_eq!(trunc_start("~/projects/trix", 8), "…ts/trix");
         assert_eq!(trunc_start("abc", 0), "");
+    }
+
+    #[test]
+    fn ctrl_click_previews_the_link_target_and_a_plain_click_still_selects() {
+        let mut app = clickable_app();
+        frame(&mut app);
+        let mut p: alacritty_terminal::vte::ansi::Processor = alacritty_terminal::vte::ansi::Processor::new();
+        p.advance(&mut *app.agents[0].term.lock(), b"\x1b]8;;https://example.com/docs\x07Read more\x1b]8;;\x07");
+        let buf = frame(&mut app);
+        let (x, y) = spot(&buf, "Read more");
+        assert!(buf[(x, y)].modifier.contains(Modifier::UNDERLINED));
+        let mouse = |kind, modifiers| AppEvent::Mouse(MouseEvent { kind, column: x, row: y, modifiers });
+        app.handle(mouse(MouseEventKind::Down(MouseButton::Left), KeyModifiers::NONE));
+        assert!(app.modal.is_none() && app.agents[0].term.lock().selection.is_some());
+        app.handle(mouse(MouseEventKind::Up(MouseButton::Left), KeyModifiers::NONE));
+        app.handle(mouse(MouseEventKind::Down(MouseButton::Left), KeyModifiers::CONTROL));
+        assert!(matches!(&app.modal, Some(Modal::Link(url, 0)) if url == "https://example.com/docs"));
+        let mut small = ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 5)).unwrap();
+        small.draw(|f| draw(f, &mut app)).unwrap();
+        app.handle(AppEvent::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE)));
+        assert!(matches!(app.modal, Some(Modal::Link(..))));
+        spot(&frame(&mut app), "https://example.com/docs");
+        click_on(&mut app, "c  copy");
+        assert!(app.modal.is_none());
+        assert_eq!(app.toast.as_ref().unwrap().text, "copied link");
+    }
+
+    #[test]
+    fn jump_is_plain_text_between_clickable_keys() {
+        let mut app = clickable_app();
+        let buf = frame(&mut app);
+        let jump = spot(&buf, "alt+1…9 to jump");
+        let grid = spot(&buf, "alt+g");
+        assert_eq!(buf[jump].bg, buf[(0, jump.1)].bg);
+        assert_ne!(buf[jump].bg, buf[grid].bg);
+        assert!(!app.hits.hints.iter().any(|(_, action)| *action == Action::Jump));
+        click_on(&mut app, "alt+g");
+        assert!(app.view == View::Grid);
     }
 
     #[test]
