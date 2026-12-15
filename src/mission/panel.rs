@@ -1,14 +1,14 @@
 use super::*;
 use crate::app::{DialogHit, Modal, TextInput, View};
 use crate::theme::Theme;
-use crate::ui::{centered, input_spans, modal_block, trunc};
+use crate::ui::{centered, input_spans, modal_block, trunc, wrap_words};
 use crossterm::event::{KeyCode as K, KeyEvent};
 use ratatui::{
     Frame,
     layout::{Margin, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Clear, Paragraph, Wrap},
+    widgets::{Clear, Paragraph},
 };
 use std::cell::{Cell, RefCell};
 use unicode_width::UnicodeWidthStr;
@@ -30,32 +30,11 @@ impl Review {
     }
 }
 
-fn wrap_words(text: &str, width: usize) -> Vec<String> {
-    let mut lines = Vec::new();
-    let mut line = String::new();
-    for word in text.split_whitespace() {
-        if !line.is_empty() && line.width() + 1 + word.width() > width {
-            lines.push(std::mem::take(&mut line));
-        }
-        if !line.is_empty() {
-            line.push(' ');
-        }
-        if word.width() > width {
-            let mut parts = crate::ui::wrapped(&[word.to_owned()], width);
-            line = parts.pop().unwrap();
-            lines.extend(parts);
-        } else {
-            line.push_str(word);
-        }
-    }
-    lines.push(line);
-    lines
-}
-
 enum Mode {
     Board,
     New,
     Confirm(Op),
+    Preview { op: Op, offset: Cell<usize>, last: Cell<bool> },
     Budget(TextInput),
 }
 
@@ -95,11 +74,14 @@ impl Panel {
     }
     fn start(&self) -> Result<Op, String> {
         let [goal, agent, budget, workers] = &self.fields;
+        let agent = agent.text.trim().to_string();
+        let budget = budget.text.parse().map_err(|_| "Enter a budget in USD")?;
+        let parallel = workers.text.parse().map_err(|_| "Enter the number of workers")?;
         Ok(Op::Start {
-            goal: goal.text.clone(),
-            agent: agent.text.trim().to_string(),
-            budget: budget.text.parse().map_err(|_| "Enter a budget in USD")?,
-            parallel: workers.text.parse().map_err(|_| "Enter the number of workers")?,
+            goal: validate_start(&goal.text, &agent, budget, parallel)?,
+            agent,
+            budget,
+            parallel,
             cwd: self.folder.clone(),
             workflow: None,
         })
@@ -137,10 +119,13 @@ impl App {
         let Some(Modal::Missions(mut p)) = self.modal.take() else { return };
         self.dirty = true;
         if key.code == K::Esc {
-            if matches!(p.mode, Mode::Board) || self.missions.items.is_empty() {
+            if matches!(p.mode, Mode::Preview { .. }) {
+                p.mode = Mode::New;
+            } else if matches!(p.mode, Mode::Board) || self.missions.items.is_empty() {
                 return;
+            } else {
+                p.mode = Mode::Board;
             }
-            p.mode = Mode::Board;
             p.error = None;
             self.modal = Some(Modal::Missions(p));
             return;
@@ -156,12 +141,21 @@ impl App {
                 K::Tab | K::Down => p.field = (p.field + 1) % 4,
                 K::BackTab | K::Up => p.field = (p.field + 3) % 4,
                 K::Enter => match p.start() {
-                    Ok(op) => cmd = Some(op),
+                    Ok(op) => {
+                        p.mode = Mode::Preview { op, offset: Cell::new(0), last: Cell::new(false) };
+                        self.dialog_hidden.set(true);
+                    }
                     Err(e) => p.error = Some(e),
                 },
                 _ => {
                     p.fields[p.field].key(&key);
                 }
+            },
+            Mode::Preview { op, offset, last } => match key.code {
+                K::PageUp | K::Up => offset.set(offset.get().saturating_sub(p.page.get())),
+                K::PageDown | K::Down if !last.get() => offset.set(offset.get() + p.page.get()),
+                K::Char('s') if last.get() => cmd = Some(op.clone()),
+                _ => {}
             },
             Mode::Confirm(op) => {
                 if key.code == K::Enter {
@@ -245,7 +239,9 @@ impl App {
                 }
                 Err(e) => {
                     p.error = Some(e);
-                    if matches!(p.mode, Mode::Confirm(_)) {
+                    if new {
+                        p.mode = Mode::New;
+                    } else if matches!(p.mode, Mode::Confirm(_)) {
                         p.mode = Mode::Board;
                     }
                 }
@@ -277,10 +273,11 @@ fn hints(f: &mut Frame, area: Rect, items: &[(K, &str)], t: &Theme, hits: &mut V
 
 pub fn draw(f: &mut Frame, app: &App, p: &Panel, area: Rect, t: &Theme, hits: &mut Vec<(Rect, DialogHit)>) {
     let new = matches!(p.mode, Mode::New);
-    let height = if new { 14 } else { area.height };
+    let preview = matches!(p.mode, Mode::Preview { .. });
+    let height = if new { 16 } else if preview { 19 } else { area.height };
     let r = centered(area, 96, height);
     f.render_widget(Clear, r);
-    let block = modal_block(if new { "New mission" } else { "Missions" }, t);
+    let block = modal_block(if new { "New mission" } else if preview { "Review mission" } else { "Missions" }, t);
     let inner = block.inner(r).inner(Margin { horizontal: 2, vertical: 0 });
     f.render_widget(block, r);
     let hidden = inner.width < 44 || inner.height < 11;
@@ -294,18 +291,55 @@ pub fn draw(f: &mut Frame, app: &App, p: &Panel, area: Rect, t: &Theme, hits: &m
     let foot = line(inner.height - 1);
     let note = line(inner.height - 2);
     let mut actions = Vec::new();
-    if new {
-        f.render_widget(Paragraph::new(styled(trunc(&crate::app::tilde(&p.folder), w), t.dim)), line(0));
+    if let Mode::Preview { op, offset, last } = &p.mode {
+        let Op::Start { goal, agent, budget, parallel, cwd, .. } = op else { unreachable!() };
+        let mut lines = wrap_words(&format!("Goal   {goal}"), w);
+        lines.extend(crate::ui::wrapped(&[format!("Folder   {}", crate::hooks::printable(&crate::app::tilde(cwd)))], w));
+        lines.push(format!("Planner   {agent} · up to {parallel} workers"));
+        lines.extend(wrap_words("The planner uses a worktree at HEAD. You review the plan before workers start.", w));
+        lines.extend(wrap_words(&format!("Budget   ${budget} · Recorded spend pauses new launches only. Running tasks continue and can exceed the budget."), w));
+        if no_spend_data(agent) {
+            lines.push("No spend data · planner cost excluded".into());
+        }
+        let page = usize::from(inner.height - 2);
+        p.page.set(page);
+        let start = offset.get().min(lines.len().saturating_sub(page));
+        offset.set(start);
+        let end = (start + page).min(lines.len());
+        last.set(end == lines.len());
+        f.render_widget(Paragraph::new(lines[start..end].join("\n")).style(Style::new().fg(t.fg_bright)), inner);
+        if lines.len() > page {
+            f.render_widget(Paragraph::new(styled(format!("↑↓ lines {}–{end} of {}", start + 1, lines.len()), t.accent)), note);
+        }
+        if last.get() {
+            actions.push((K::Char('s'), "s start planner"));
+        } else {
+            actions.push((K::Down, "↓ more"));
+        }
+        actions.push((K::Esc, "esc edit"));
+    } else if new {
+        f.render_widget(Paragraph::new(styled(crate::ui::trunc_start(&crate::app::tilde(&p.folder), w), t.fg)), line(0));
         for (i, (title, placeholder)) in
             [("Goal", "What should the team accomplish?"), ("Planner", "codex, claude, gemini…"), ("Budget USD", "15"), ("Parallel", "1–8 workers")]
                 .into_iter()
                 .enumerate()
         {
-            let r = line(i as u16 + 2);
+            let r = line([1, 2, 3, 6][i]);
             let active = p.field == i;
             let (input, cursor) = input_spans(&p.fields[i], active, placeholder, t, w - 15);
-            let mut spans = vec![styled(format!("{} {title:<12}", if active { "›" } else { " " }), if active { t.accent } else { t.dim })];
+            let mut spans = vec![styled(format!("{} {title:<12}", if active { "›" } else { " " }), if active { t.accent } else { t.fg })];
             spans.extend(input);
+            if i == 2 {
+                let hint = "  · Only new launches pause";
+                let inline = spans.iter().map(Span::width).sum::<usize>() + hint.width() <= w;
+                if inline {
+                    spans.push(styled(hint, t.yellow));
+                } else {
+                    f.render_widget(Paragraph::new(styled("Only new launches pause at the budget.", t.yellow)), line(4));
+                }
+                let warning = styled("Running work continues and may overspend.", t.fg_bright);
+                f.render_widget(Paragraph::new(warning), line(if inline { 4 } else { 5 }));
+            }
             f.render_widget(Paragraph::new(Line::from(spans)), r);
             if let Some(cx) = cursor {
                 f.set_cursor_position((r.x + 14 + cx, r.y));
@@ -313,15 +347,10 @@ pub fn draw(f: &mut Frame, app: &App, p: &Panel, area: Rect, t: &Theme, hits: &m
             hits.push((r, DialogHit::Field(i)));
         }
         if no_spend_data(p.fields[1].text.trim()) {
-            f.render_widget(Paragraph::new(styled("No spend data · planner cost excluded", t.yellow)), line(6));
+            f.render_widget(Paragraph::new(styled("No spend data · planner cost excluded", t.yellow)), line(7));
         }
-        f.render_widget(
-            Paragraph::new("One planner starts in a worktree at HEAD. Review its plan before workers start. The budget pauses new launches only.")
-                .wrap(Wrap { trim: true })
-                .style(Style::new().fg(t.dim)),
-            Rect { height: 3, ..line(7) },
-        );
-        actions.extend([(K::Tab, "tab next"), (K::Enter, "enter start planner"), (K::Esc, "esc back")]);
+        f.render_widget(Paragraph::new(styled("Review the plan before workers start.", t.fg)), line(8));
+        actions.extend([(K::Tab, "tab next"), (K::Enter, "enter review"), (K::Esc, "esc back")]);
     } else {
         let m = &app.missions.items[p.current];
         let fraction = format!("{} / {}  ‹ ›", p.current + 1, app.missions.items.len());
@@ -452,13 +481,17 @@ pub fn draw(f: &mut Frame, app: &App, p: &Panel, area: Rect, t: &Theme, hits: &m
                 let (text, cursor) = input_spans(input, true, "USD", t, w - 15);
                 let mut spans = vec![styled("Budget USD   ", t.accent)];
                 spans.extend(text);
+                let hint = "  · pauses new launches only";
+                if spans.iter().map(Span::width).sum::<usize>() + hint.width() <= w {
+                    spans.push(styled(hint, t.yellow));
+                }
                 f.render_widget(Paragraph::new(Line::from(spans)), note);
                 if let Some(cx) = cursor {
                     f.set_cursor_position((note.x + 13 + cx, note.y));
                 }
                 actions.extend([(K::Enter, "enter save"), (K::Esc, "esc back")]);
             }
-            Mode::New => unreachable!(),
+            Mode::New | Mode::Preview { .. } => unreachable!(),
         }
     }
     if let Some(error) = app.missions.error.as_ref().or(p.error.as_ref()) {

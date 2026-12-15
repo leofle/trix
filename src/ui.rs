@@ -27,7 +27,9 @@ const SIDEBAR_MINI_W: u16 = 18;
 const SIDEBAR_ICONS_W: u16 = 7;
 /// The narrowest a grid pane gets while the sidebar shows. Narrower
 /// than this, the sidebar steps aside in grid view.
-const GRID_TILE_MIN: u16 = 30;
+// At 120 columns this leaves two 59-column tiles instead of two 41-column
+// tiles beside the wide sidebar. A deliberately narrow sidebar still fits.
+const GRID_TILE_MIN: u16 = 48;
 /// In focus view, the sidebar steps down a size rather than leave the
 /// agent's pane narrower than this.
 const FOCUS_COMFORT_W: u16 = 60;
@@ -90,7 +92,7 @@ fn frame_no(app: &App) -> usize {
 pub fn state_color(t: &Theme, s: State) -> Color {
     match s {
         State::Starting => t.cyan,
-        State::Idle => t.dim,
+        State::Idle => t.fg,
         State::Working => t.yellow,
         State::Blocked => t.red,
         State::Done => t.green,
@@ -109,7 +111,7 @@ fn glyph(app: &App, s: State) -> (&'static str, Style) {
             ("▲", Style::new().fg(if on { t.red } else { mix(t.red, t.surface, 0.55) }).add_modifier(Modifier::BOLD))
         }
         State::Done => ("✓", Style::new().fg(t.green).add_modifier(Modifier::BOLD)),
-        State::Idle => ("○", Style::new().fg(t.dim)),
+        State::Idle => ("○", Style::new().fg(t.fg)),
         State::Exited => ("■", Style::new().fg(t.muted)),
     }
 }
@@ -234,7 +236,7 @@ fn top_bar(f: &mut Frame, app: &App, area: Rect, t: &Theme) -> Option<Rect> {
             true,
             vec![
                 Span::raw("  "),
-                Span::styled(format!(" ↑ v{ver} "), Style::new().fg(fg).bg(t.green).add_modifier(Modifier::BOLD)),
+                Span::styled(format!(" ↑ v{ver} {} ", if app.update_launched.as_deref() == Some(ver) { "check installer" } else { "available" }), Style::new().fg(fg).bg(t.green).add_modifier(Modifier::BOLD)),
             ],
         ));
     } else if let Some(ver) = app.restart_for_update() {
@@ -244,7 +246,7 @@ fn top_bar(f: &mut Frame, app: &App, area: Rect, t: &Theme) -> Option<Rect> {
             true,
             vec![
                 Span::raw("  "),
-                Span::styled(format!(" ↻ restart for v{ver} "), Style::new().fg(fg).bg(t.accent).add_modifier(Modifier::BOLD)),
+                Span::styled(format!(" ↻ binary changed · quit for v{ver} "), Style::new().fg(fg).bg(t.accent).add_modifier(Modifier::BOLD)),
             ],
         ));
     }
@@ -320,7 +322,7 @@ fn top_bar(f: &mut Frame, app: &App, area: Rect, t: &Theme) -> Option<Rect> {
                 }
                 spans.push(Span::styled(" · ", Style::new().fg(t.muted)));
             }
-            spans.push(Span::styled(format!("{} tok", crate::usage::tokens(tokens)), Style::new().fg(t.dim)));
+            spans.push(Span::styled(format!("{} tok", crate::usage::tokens(tokens)), Style::new().fg(t.fg)));
             spans.push(Span::styled("  ·  ", Style::new().fg(t.muted)));
             right.push((4, spans));
         }
@@ -332,9 +334,20 @@ fn top_bar(f: &mut Frame, app: &App, area: Rect, t: &Theme) -> Option<Rect> {
             Span::styled("  ·  ", Style::new().fg(t.muted)),
         ]));
     }
-    right.push((6, vec![Span::styled(view, Style::new().fg(t.dim)), Span::styled("  ·  ", Style::new().fg(t.muted))]));
-    // The clock goes just before "needs you", the one that matters.
-    right.push((7, vec![Span::styled(clock(), Style::new().fg(t.fg)), Span::raw(" ")]));
+    let count = if app.selected.is_empty() { app.agents.len() } else { app.selected.len() };
+    if app.view == View::Grid && !app.selected.is_empty() {
+        let selection = format!("{count} of {} · the selection  ·  ", app.agents.len());
+        right.push((5, vec![Span::styled(selection, Style::new().fg(t.fg))]));
+    }
+    let view = if app.view == View::Grid && count > GRID_PAGE {
+        let page = app.grid_slot(app.focus).unwrap_or(0) / GRID_PAGE + 1;
+        Span::styled(format!(" page {page}/{} ", count.div_ceil(GRID_PAGE)), Style::new().fg(t.bg).bg(t.accent).add_modifier(Modifier::BOLD))
+    } else {
+        Span::styled(view, Style::new().fg(t.fg).add_modifier(Modifier::BOLD))
+    };
+    right.push((6, vec![view]));
+    // Give up the clock before activity and cost. Keep its separator with it.
+    right.push((1, vec![Span::styled("  ·  ", Style::new().fg(t.muted)), Span::styled(clock(), Style::new().fg(t.dim)), Span::raw(" ")]));
 
     let left_w = |items: &[(u8, bool, Vec<Span>)]| items.iter().flat_map(|(_, _, s)| s).map(|s| s.width()).sum::<usize>();
     let right_w = |items: &[(u8, Vec<Span>)]| items.iter().flat_map(|(_, s)| s).map(|s| s.width()).sum::<usize>();
@@ -393,16 +406,29 @@ fn clock() -> String {
 /// open over the workspace.
 fn bottom_bar(f: &mut Frame, app: &App, area: Rect, t: &Theme) -> (Vec<(Rect, Action)>, Option<Rect>) {
     let key = |k: &str| Span::styled(format!(" {k} "), Style::new().fg(t.fg_bright).bg(t.surface_hi));
-    let lab = |l: &str| Span::styled(format!(" {l}   "), Style::new().fg(t.dim));
+    let lab = |l: &str| Span::styled(format!(" {l}   "), Style::new().fg(t.fg));
     let mut spans = vec![Span::raw(" ")];
     let hints: Vec<(String, String, Option<Action>)> = if app.modal.is_some() {
         // A list or a page of help has nothing to cancel.
-        let leaves = matches!(app.modal, Some(Modal::Help | Modal::Spend(_) | Modal::Settings(_) | Modal::Search(_) | Modal::Menu(_) | Modal::Review(_)));
+        let leaves = matches!(app.modal, Some(Modal::Help | Modal::Guide(_) | Modal::Spend(_) | Modal::Settings(_) | Modal::Search(_) | Modal::Menu(_) | Modal::Review(_)));
         vec![("esc".into(), (if leaves { "close" } else { "cancel" }).into(), None)]
     } else {
         let n = app.selected.len();
-        let shown: Vec<(Action, String)> = if app.agents.is_empty() {
-            vec![(Action::New, "new agent".into()), (Action::Projects, "projects".into()), (Action::Missions, "missions".into()), (Action::Help, "keys".into()), (Action::Settings, "settings".into()), (Action::Quit, "quit".into())]
+        let shown: Vec<(Action, String)> = if app.view == View::Grid && !app.agents.is_empty() {
+            let mut actions = vec![
+                (Action::Grid, "focus".into()),
+                (Action::Next, "next pane".into()),
+                (Action::Help, "help".into()),
+                (Action::Attention, "attention".into()),
+            ];
+            if n > 0 {
+                actions.push((Action::Broadcast, format!("send to {n}")));
+                actions.push((Action::Close, format!("close {n}")));
+            }
+            actions.extend([(Action::Jump, "to jump".into()), (Action::New, "new".into()), (Action::Menu, "menu".into())]);
+            actions
+        } else if app.agents.is_empty() {
+            vec![(Action::New, "new agent".into()), (Action::Projects, "projects".into()), (Action::Missions, "missions".into()), (Action::Help, "help".into()), (Action::Settings, "settings".into()), (Action::Quit, "quit".into())]
         } else if n > 0 {
             // What the keys do to the selection now.
             vec![
@@ -411,18 +437,18 @@ fn bottom_bar(f: &mut Frame, app: &App, area: Rect, t: &Theme) -> (Vec<(Rect, Ac
                 (Action::Close, format!("close {n}")),
                 (Action::Menu, "menu".into()),
                 (Action::Select, "select".into()),
-                (Action::Help, "keys".into()),
+                (Action::Help, "help".into()),
             ]
         } else {
             [
                 (Action::New, "new"),
                 (Action::Attention, "attention"),
-                (Action::Jump, "to jump"),
+                (Action::Help, "help"),
                 (Action::Grid, "grid"),
+                (Action::Jump, "to jump"),
                 (Action::Projects, "projects"),
                 (Action::Missions, "missions"),
                 (Action::Broadcast, "broadcast"),
-                (Action::Help, "keys"),
                 (Action::Settings, "settings"),
             ]
             .into_iter()
@@ -559,15 +585,25 @@ fn sidebar(f: &mut Frame, app: &mut App, area: Rect, size: SidebarSize, t: &Them
         app.hits.cards.push((r, app.agents[i].id));
     }
     // What's out of view, in the free rows above and below the scrolling part.
-    let more = |k: usize, arrow: &str| if mini { format!(" {arrow} {k}") } else { format!("  {arrow} {k} more") };
+    let more = |k: usize, arrow: &str| {
+        let mut label = if mini { format!(" {arrow} {k}") } else { format!("  {arrow} {k} more") };
+        let (action, verb) = if !compact { (Action::Compact, "compact") } else if arrow == "↑" { (Action::Prev, "prev") } else { (Action::Next, "next") };
+        if let Some(key) = app.config.keys.label(action) {
+            let hint = format!(" · {key} {verb}");
+            if label.width() + hint.width() <= inner.width as usize {
+                label.push_str(&hint);
+            }
+        }
+        label
+    };
     if first > 0 {
-        f.render_widget(Paragraph::new(Span::styled(more(first, "↑"), Style::new().fg(t.muted))), Rect { y: top - 1, height: 1, ..inner });
+        f.render_widget(Paragraph::new(Span::styled(more(first, "↑"), Style::new().fg(t.fg))), Rect { y: top - 1, height: 1, ..inner });
     }
     // Right under the last card shown: its gap row, or the next row.
     let below = rest - first.min(rest) - shown;
     let y = top + (shown.saturating_sub(1) * per) as u16 + if compact { 1 } else { 3 };
     if below > 0 && shown > 0 && y < area.bottom().saturating_sub(2) {
-        f.render_widget(Paragraph::new(Span::styled(more(below, "↓"), Style::new().fg(t.muted))), Rect { y, height: 1, ..inner });
+        f.render_widget(Paragraph::new(Span::styled(more(below, "↓"), Style::new().fg(t.fg))), Rect { y, height: 1, ..inner });
     }
 
     // "new agent" button pinned to the bottom of the rail.
@@ -630,7 +666,7 @@ fn card(f: &mut Frame, app: &App, i: usize, r: Rect, compact: bool, size: Sideba
     if let Some(c) = bar_color {
         for y in r.y..r.bottom() {
             if let Some(cell) = f.buffer_mut().cell_mut((r.x, y)) {
-                cell.set_symbol("▌").set_fg(c);
+                cell.set_symbol(if selected && y == r.y { "▶" } else { "▌" }).set_fg(c);
             }
         }
     }
@@ -755,7 +791,7 @@ fn card_text(f: &mut Frame, app: &App, i: usize, r: Rect, compact: bool, size: S
         // Row 2: index centered under the pill; status glyph leading activity.
         let act_style = match a.state {
             State::Blocked => Style::new().fg(t.red),
-            State::Working => Style::new().fg(t.fg),
+            State::Working | State::Idle => Style::new().fg(t.fg),
             State::Done => Style::new().fg(mix(t.green, t.fg, 0.4)),
             _ => Style::new().fg(t.dim),
         };
@@ -838,7 +874,7 @@ fn card_text(f: &mut Frame, app: &App, i: usize, r: Rect, compact: bool, size: S
     // Row 2: what it is doing right now.
     let act_style = match a.state {
         State::Blocked => Style::new().fg(t.red),
-        State::Working => Style::new().fg(t.fg),
+        State::Working | State::Idle => Style::new().fg(t.fg),
         State::Done => Style::new().fg(mix(t.green, t.fg, 0.4)),
         _ => Style::new().fg(t.dim),
     };
@@ -900,7 +936,7 @@ fn context_color(t: &Theme, used: f32) -> Option<Color> {
 /// Spend's color: plain, then yellow past the warning, red over budget.
 fn budget_color(t: &Theme, level: u8) -> Color {
     match level {
-        0 => t.dim,
+        0 => t.fg,
         1 => t.yellow,
         _ => t.red,
     }
@@ -1037,7 +1073,7 @@ fn sparkline(a: &Agent, width: usize, color: Color, base: Color) -> Vec<Span<'st
 }
 
 /// `trunc` from the other end: the last `max` cells of `s`, after an ellipsis.
-fn trunc_start(s: &str, max: usize) -> String {
+pub(crate) fn trunc_start(s: &str, max: usize) -> String {
     if s.width() <= max {
         return s.to_string();
     }
@@ -1171,7 +1207,7 @@ fn pane_title(app: &App, a: &Agent, border: Color, width: u16, compact: bool, t:
             if fit.activity && !compact && !a.activity.is_empty() {
                 left.push(Span::styled(
                     trunc(&a.activity, 60),
-                    Style::new().fg(if a.state == State::Blocked { t.red } else { t.dim }),
+                    Style::new().fg(if a.state == State::Blocked { t.red } else { t.fg }),
                 ));
                 left.push(Span::raw(" "));
             }
@@ -1225,7 +1261,7 @@ fn pane_title(app: &App, a: &Agent, border: Color, width: u16, compact: bool, t:
             left.push(Span::styled("· ", Style::new().fg(t.muted)));
             left.push(Span::styled(
                 trunc(&a.activity, 60),
-                Style::new().fg(if a.state == State::Blocked { t.red } else { t.dim }),
+                Style::new().fg(if a.state == State::Blocked { t.red } else { t.fg }),
             ));
             left.push(Span::raw(" "));
         }
@@ -1287,7 +1323,22 @@ fn pane_block<'a>(app: &App, a: &Agent, focused: bool, width: u16, compact: bool
     }
     status.push(Span::styled(format!(" {} ", a.state.label()), Style::new().fg(sc)));
     status.push(Span::styled(format!("{} ", fmt_dur(elapsed(a))), Style::new().fg(t.dim)));
+    // Leave the state and the input marker intact when metrics would crowd them out.
+    let marker = if focused && app.view == View::Grid { " ▶ " } else { "" };
+    let room = (width as usize).saturating_sub(2 + marker.width());
+    while status.len() > 2 && status.iter().map(Span::width).sum::<usize>() > room {
+        status.drain(..2);
+    }
+    if status.iter().map(Span::width).sum::<usize>() > room {
+        status.pop();
+    }
     let status = TLine::from(status);
+    let hint = if focused && app.view == View::Focus && a.kind.takes_prompts() && a.state != State::Exited {
+        let scope = format!(" {} controls approvals ", a.kind.label());
+        if scope.width() + status.width() + 2 <= room { scope } else { String::new() }
+    } else {
+        marker.to_string()
+    };
     Block::new()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
@@ -1295,6 +1346,7 @@ fn pane_block<'a>(app: &App, a: &Agent, focused: bool, width: u16, compact: bool
         .padding(Padding::horizontal(1))
         .title_top(left)
         .title_top(right.right_aligned())
+        .title_bottom(Span::styled(hint, Style::new().fg(t.fg_bright).add_modifier(Modifier::BOLD)))
         .title_bottom(status.right_aligned())
 }
 
@@ -1466,7 +1518,7 @@ fn grid_view(f: &mut Frame, app: &mut App, area: Rect, t: &Theme) -> Option<(u16
     // The selected agents, or with none selected, all of them.
     let shown = app.grid_shown();
     let slot = app.grid_slot(app.focus).unwrap_or(0);
-    let (tiles, page, pages) = grid_tiles(shown.len(), slot, area);
+    let (tiles, _, _) = grid_tiles(shown.len(), slot, area);
     let mut cursor = None;
     for (i, c) in tiles.into_iter().map(|(s, c)| (shown[s], c)) {
         let focused = i == app.focus;
@@ -1486,22 +1538,6 @@ fn grid_view(f: &mut Frame, app: &mut App, area: Rect, t: &Theme) -> Option<(u16
             fade(f.buffer_mut(), inner, t, 0.35);
         }
         pane_overlays(f, a, c, inner, &app.key(Action::Close), t);
-    }
-    // On the bottom border: that these are the selection, which page, and
-    // how to get to the others.
-    let mut notes = Vec::new();
-    if !app.selected.is_empty() {
-        notes.push(format!("{} of {} · the selection", shown.len(), app.agents.len()));
-    }
-    if pages > 1 {
-        let next = app.config.keys.label(Action::Next).unwrap_or_default();
-        notes.push(format!("page {page}/{pages} · {next} next"));
-    }
-    if !notes.is_empty() {
-        let s = format!(" {} ", notes.join(" · "));
-        let w = (s.chars().count() as u16).min(area.width);
-        let r = Rect { x: area.x + area.width.saturating_sub(w) / 2, y: area.bottom().saturating_sub(1), width: w, height: 1 };
-        f.render_widget(Paragraph::new(Span::styled(s, Style::new().fg(t.bg).bg(t.accent))), r);
     }
     cursor
 }
@@ -1694,7 +1730,7 @@ fn backdrop(buf: &mut Buffer, area: Rect, t: &Theme) {
 const LOGO: [&str; 3] = ["▀█▀ █▀█ █ ▀▄▀", " █  █▀▄ █ ▄▀▄", ""];
 
 fn empty_state(f: &mut Frame, app: &mut App, area: Rect, t: &Theme) {
-    let h = 13u16;
+    let h = if cfg!(target_os = "macos") { 14u16 } else { 13u16 };
     let y0 = area.y + area.height.saturating_sub(h) / 2;
     let w = LOGO[0].chars().count() as u16;
     let x0 = area.x + area.width.saturating_sub(w) / 2;
@@ -1730,6 +1766,8 @@ fn empty_state(f: &mut Frame, app: &mut App, area: Rect, t: &Theme) {
         ]);
         center(f, y, line);
     }
+    #[cfg(target_os = "macos")]
+    center(f, y0 + 13, TLine::from(Span::styled("Mac · Set Option to send Alt (Meta) in your terminal", Style::new().fg(t.fg))));
     let theme_note = match &app.theme_source {
         ThemeSource::Omarchy => "following your omarchy theme".to_string(),
         ThemeSource::File(p) => format!("theme from {}", crate::app::tilde(p)),
@@ -1934,28 +1972,54 @@ fn modal(f: &mut Frame, app: &App, area: Rect, t: &Theme, hits: &mut Vec<(Rect, 
             }
         }
         Modal::Projects { items, sel } => {
-            let r = centered(area, 68, items.len().min(10) as u16 + 5);
+            let r = centered(area, 80, items.len().min(10) as u16 + 6);
             f.render_widget(Clear, r);
             let block = modal_block("Projects", t);
             let rows = Rows::new(block.inner(r), 1, true);
             f.render_widget(block, r);
-            let fit = rows.body() as usize;
+            let intro = u16::from(rows.body() >= 3);
+            if intro > 0 {
+                let what = if items.len() == 1 {
+                    "Create a project to group agents in their own session and starting folder."
+                } else {
+                    "Each project has its own agents and starting folder. * marks this session."
+                };
+                let short = "Projects group agents by starting folder.";
+                let text = if what.width() <= rows.area.width as usize { what } else { short };
+                f.render_widget(Paragraph::new(text).style(Style::new().fg(t.fg_bright)), rows.at(0).unwrap());
+            }
+            let fit = (rows.body() - intro) as usize;
             app.dialog_hidden.set(fit == 0 || rows.area.width < 8);
             let start = (sel + 1).saturating_sub(fit);
             for i in start..(start + fit).min(items.len() + 1) {
-                let Some(row) = rows.at((i - start) as u16) else { continue };
+                let Some(row) = rows.at(intro + (i - start) as u16) else { continue };
+                let cursor = if i == *sel { "›" } else { " " };
                 let (label, path) = match items.get(i) {
-                    Some((name, path)) => {
-                        let mark = if name == crate::session::name() { "*" } else { " " };
-                        (format!(" {mark} {name}  "), tilde(path))
+                    Some((name, path, saved)) => {
+                        let current = name == crate::session::name();
+                        let mark = if current { "*" } else { " " };
+                        let count = if current {
+                            let n = app.agents.len();
+                            format!(" · {n} agent{}", if n == 1 { "" } else { "s" })
+                        } else {
+                            saved.map(|n| format!(" · {n} saved")).unwrap_or_default()
+                        };
+                        let folder = if current && path.as_os_str().is_empty() {
+                            tilde(&app.start_dir)
+                        } else if path.as_os_str().is_empty() {
+                            "no fixed folder".into()
+                        } else {
+                            tilde(path)
+                        };
+                        (format!("{cursor}{mark} {name}{count}  "), crate::hooks::printable(&folder))
                     }
-                    None => (" + New project".into(), String::new()),
+                    None => (format!("{cursor}+ New project"), String::new()),
                 };
                 let style = if i == *sel { Style::new().fg(t.bg).bg(t.accent) } else { Style::new().fg(t.fg) };
                 let room = (row.width as usize).saturating_sub(label.width() + 1);
                 let line = TLine::from(vec![
                     Span::styled(label, style.add_modifier(Modifier::BOLD)),
-                    Span::styled(trunc_start(&path, room), if i == *sel { style } else { style.fg(t.dim) }),
+                    Span::styled(trunc_start(&path, room), style),
                 ]);
                 f.render_widget(Paragraph::new(line).style(style), row);
                 hits.push((row, DialogHit::Result(i)));
@@ -2074,7 +2138,7 @@ fn modal(f: &mut Frame, app: &App, area: Rect, t: &Theme, hits: &mut Vec<(Rect, 
         Modal::New(form) => {
             // The kind row keeps the main kinds and "more ▸", so new kinds
             // don't widen it.
-            let r = centered(area, 72, 16);
+            let r = centered(area, 72, 20);
             f.render_widget(Clear, r);
             let block = modal_block("New agent", t);
             let inner = block.inner(r);
@@ -2085,7 +2149,30 @@ fn modal(f: &mut Frame, app: &App, area: Rect, t: &Theme, hits: &mut Vec<(Rect, 
             // and with no room at all, none do.
             let rows = Rows::new(inner, 2, true);
             let n = NEW_FIELDS.len() as u16;
-            let body = rows.body();
+            // Keep the launch summary below the folder dropdown. Preserve all
+            // fields before allocating space for setup and permission notes.
+            let summary = rows.body().saturating_sub(n).min(if form.kind.takes_prompts() { 4 } else { 1 });
+            let body = rows.body() - summary;
+            let width = rows.area.width as usize;
+            if summary > 0 {
+                let mode = if form.worktree { "Separate worktree from" } else { "Direct edits in" };
+                let dir = form.folders.resolve(&form.dir.text);
+                let path = trunc_start(&tilde(&dir), width.saturating_sub(mode.width() + 1));
+                let title = Span::styled(format!("{mode} {path}"), Style::new().fg(t.fg_bright).add_modifier(Modifier::BOLD));
+                f.render_widget(Paragraph::new(title), rows.at(body).unwrap());
+            }
+            if summary >= 2 {
+                let note = "Auto may edit files or run commands without asking.";
+                f.render_widget(Paragraph::new(trunc(note, width)).style(Style::new().fg(t.fg)), rows.at(body + 1).unwrap());
+            }
+            if summary >= 3 {
+                let via = crate::install::needs(form.kind).replace("curl", "vendor script");
+                let setup = format!("If missing, Trix installs via {via}.");
+                f.render_widget(Paragraph::new(trunc(&setup, width)).style(Style::new().fg(t.fg)), rows.at(body + 2).unwrap());
+            }
+            if summary >= 4 {
+                f.render_widget(Paragraph::new("Sign-in and provider charges may apply.").style(Style::new().fg(t.fg)), rows.at(body + 3).unwrap());
+            }
             let step = if body >= 2 * n - 1 { 2 } else { 1 };
             let pad = u16::from(body >= (n - 1) * step + 2);
             let fit = (body - pad).div_ceil(step) as usize;
@@ -2160,13 +2247,13 @@ fn modal(f: &mut Frame, app: &App, area: Rect, t: &Theme, hits: &mut Vec<(Rect, 
                     2 => input_spans(&form.name, active, "agent name", t, field_w),
                     3 => input_spans(&form.prompt, active, "optional first message", t, field_w),
                     4 => {
-                        let (dot, txt) = if form.worktree { ("●", "isolated git worktree on ") } else { ("○", "off — work in the folder directly") };
+                        let (dot, txt) = if form.worktree { ("●", "on · separate checkout on ") } else { ("○", "off · anyone here edits the same files") };
                         let mut v = vec![
                             Span::styled(format!("{dot} "), Style::new().fg(if form.worktree { t.green } else { t.dim })),
-                            Span::styled(txt, Style::new().fg(if form.worktree { t.fg } else { t.dim })),
+                            Span::styled(txt, Style::new().fg(t.fg_bright)),
                         ];
                         if form.worktree {
-                            v.push(Span::styled(format!("trix/{}", crate::app::slug(&form.name.text)), Style::new().fg(t.magenta)));
+                            v.push(Span::styled(format!("trix/{}", crate::app::worktree_name(&crate::app::slug(&form.name.text))), Style::new().fg(t.magenta)));
                         }
                         (v, None)
                     }
@@ -2191,7 +2278,7 @@ fn modal(f: &mut Frame, app: &App, area: Rect, t: &Theme, hits: &mut Vec<(Rect, 
                 }
             }
             let picking = folder_row.is_some_and(|row| {
-                let room = Rect { y: row.y + 1, height: rows.end.saturating_sub(row.y + 1), ..row };
+                let room = Rect { y: row.y + 1, height: (rows.end - summary).saturating_sub(row.y + 1), ..row };
                 let mut over = Vec::new();
                 folder_list(f, &form.folders, room, label_w as usize + 1, t, &mut over);
                 hits.splice(under..under, over);
@@ -2211,8 +2298,15 @@ fn modal(f: &mut Frame, app: &App, area: Rect, t: &Theme, hits: &mut Vec<(Rect, 
                 // Short of room, pick goes first, then complete.
                 fit_hints(&[("tab", "complete"), ("↑↓", "pick"), ("enter", if picking { "choose" } else { "launch" })], &[1, 0], foot_w, true, t)
             } else {
-                // Short of room, toggle goes first, then agent, then next.
-                fit_hints(&[("tab", "next"), ("←→", "agent"), ("space", "toggle"), ("enter", "launch")], &[2, 1, 0, 3], foot_w, true, t)
+                let mut hints = vec![("tab", "next")];
+                match form.field {
+                    0 => hints.push(("←→", "agent")),
+                    4 => hints.push(("space", "toggle")),
+                    _ => {}
+                }
+                hints.push(("enter", "launch"));
+                let drop = if hints.len() == 3 { &[1, 0, 2][..] } else { &[0, 1][..] };
+                fit_hints(&hints, drop, foot_w, true, t)
             };
             if let Some(row) = rows.foot().filter(|_| !on_foot) {
                 // One cell nearer the right border than the fields' edge.
@@ -2366,9 +2460,17 @@ fn modal(f: &mut Frame, app: &App, area: Rect, t: &Theme, hits: &mut Vec<(Rect, 
         Modal::ConfirmQuit(sel) => {
             let live = app.agents.iter().filter(|a| a.state != State::Exited).count();
             let detach = app.config.keys.label(Action::Detach).map(|k| format!(" {k} detaches instead.")).unwrap_or_default();
+            if let Some(target) = app.restart_for_update() {
+                let title = format!("Quit trix v{} · target v{target}", env!("CARGO_PKG_VERSION"));
+                let text = format!("Quit stops {live} running agent{}. Finish work first.", if live == 1 { "" } else { "s" });
+                let extra = format!("Binary changed. Run `{}` again to load it.", crate::session::command());
+                app.dialog_hidden.set(confirm_with(f, area, t, &title, &text, Some(&extra), &CONFIRM_BUTTONS, *sel, hits));
+                return;
+            }
             app.dialog_hidden.set(confirm(f, area, t, "Quit trix", &format!("{live} agent{} still running and will be stopped.{detach}", if live == 1 { " is" } else { "s are" }), *sel, hits));
         }
-        Modal::Help => help(f, app, area, t),
+        Modal::Help => help(f, app, area, t, hits),
+        Modal::Guide(offset) => guide(f, app, area, t, offset, hits),
         Modal::Spend(s) => spend_panel(f, app, s, area, t),
         Modal::Restore(sel) => {
             let summary = app.pending_restore.as_ref().map(|p| p.summary()).unwrap_or_default();
@@ -3029,7 +3131,7 @@ fn key_help(pairs: &[(&str, &str)], t: &Theme) -> TLine<'static> {
             spans.push(Span::raw("   "));
         }
         spans.push(Span::styled(k.to_string(), Style::new().fg(t.accent)));
-        spans.push(Span::styled(format!(" {what}"), Style::new().fg(t.dim)));
+        spans.push(Span::styled(format!(" {what}"), Style::new().fg(t.fg)));
     }
     TLine::from(spans)
 }
@@ -3175,7 +3277,7 @@ fn fit_hints(pairs: &[(&str, &str)], drop: &[usize], width: usize, accent_last: 
         }
         let key = if accent_last && i == last { Style::new().fg(t.accent).add_modifier(Modifier::BOLD) } else { Style::new().fg(t.fg) };
         spans.push(Span::styled(k.to_string(), key));
-        spans.push(Span::styled(format!(" {what}"), Style::new().fg(t.dim)));
+        spans.push(Span::styled(format!(" {what}"), Style::new().fg(if accent_last && i == last { t.fg_bright } else { t.fg })));
     }
     spans.push(Span::raw(" "));
     TLine::from(spans)
@@ -3271,12 +3373,31 @@ fn key_pair(a: &str, b: &str) -> String {
     }
 }
 
-fn help(f: &mut Frame, app: &App, area: Rect, t: &Theme) {
-    let r = centered(area, 82, 20);
-    f.render_widget(Clear, r);
-    let block = modal_block("Keys", t);
-    let inner = block.inner(r);
-    f.render_widget(block, r);
+pub(crate) fn wrap_words(text: &str, width: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for word in text.split_whitespace() {
+        if !line.is_empty() && line.width() + 1 + word.width() > width {
+            lines.push(std::mem::take(&mut line));
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        if word.width() > width {
+            let mut parts = wrapped(&[word.to_owned()], width);
+            line = parts.pop().unwrap();
+            lines.extend(parts);
+        } else {
+            line.push_str(word);
+        }
+    }
+    lines.push(line);
+    lines
+}
+
+type Shortcut = (String, &'static str);
+
+fn shortcuts(app: &App) -> [Vec<Shortcut>; 2] {
     let k = |a| app.key(a);
     let left: Vec<(String, &str)> = vec![
         (String::new(), "AGENTS"),
@@ -3312,6 +3433,77 @@ fn help(f: &mut Frame, app: &App, area: Rect, t: &Theme) {
         (k(Action::Detach), "detach · keeps running"),
         (k(Action::Quit), "quit · stops agents"),
     ];
+    [left, right]
+}
+
+fn guide(f: &mut Frame, app: &App, area: Rect, t: &Theme, offset: &std::cell::Cell<usize>, hits: &mut Vec<(Rect, DialogHit)>) {
+    use crossterm::event::KeyCode;
+    let r = centered(area, 82, 24);
+    f.render_widget(Clear, r);
+    let block = modal_block("Workspace guide", t);
+    let rows = Rows::new(block.inner(r), 2, true);
+    f.render_widget(block, r);
+    let width = rows.area.width as usize;
+    if width < 2 || rows.body() == 0 {
+        return;
+    }
+    let mut lines = Vec::new();
+    let mut add = |text: &str, color| {
+        for line in wrap_words(text, width) {
+            lines.push(TLine::from(Span::styled(line, Style::new().fg(color))));
+        }
+    };
+    add("AGENT STATES", t.accent);
+    add("▶ Focus receives your typing. A check beside the number marks a selection.", t.fg);
+    add("○ Idle or ready means waiting for a task. A spinner means starting or working.", t.fg);
+    add("▲ Needs you means a question or approval. Read the prompt in that pane.", t.fg);
+    add("✓ Done means the turn ended. • Unseen marks activity. ■ Exited means stopped.", t.fg);
+    add("PERMISSIONS", t.accent);
+    add("The agent controls permissions. Auto may edit files and run commands without asking. Check its mode and allowed actions before sending a task.", t.fg);
+    add("Use Shift+Tab only when the agent offers it. Trix passes it through and never answers approval prompts.", t.fg);
+    add("USAGE", t.accent);
+    add("tok includes input, output and cache reads and writes. Context is the current conversation window. $ estimates reported usage at model prices.", t.fg);
+    add("Pane totals cover one agent. The header covers the session or the monthly budget. Missing prices or usage can leave costs out.", t.fg);
+    add(&format!("{} shows monthly spend by model.", app.key(Action::Spend)), t.fg);
+    if cfg!(target_os = "macos") {
+        add("MAC KEYBOARD", t.accent);
+        add("Set Option to send Alt. In Terminal enable Use Option as Meta key. In iTerm2 set Left Option to Esc+.", t.fg);
+    }
+    add(&format!("TRIX v{} ACTIVE", env!("CARGO_PKG_VERSION")), t.accent);
+    if let Some(target) = app.restart_for_update() {
+        add(&format!("Binary changed. Target v{target}. Quit stops running agents. Finish work, quit and run {} again.", crate::session::command()), t.fg);
+    } else if let Some(target) = app.available_update() {
+        if app.update_launched.as_deref() == Some(target) {
+            add(&format!("Installer opened for v{target}. Check its terminal for progress or errors."), t.fg);
+        } else {
+            add(&format!("v{target} available. Click the update badge to review installation."), t.fg);
+        }
+    }
+    add("Updates inside a pane belong to that program. Trix updates appear in the top bar.", t.fg);
+    for (key, label) in shortcuts(app).into_iter().flatten() {
+        if key.is_empty() {
+            add(label, t.accent);
+        } else {
+            add(&format!("{key}   {label}"), t.fg);
+        }
+    }
+    let start = offset.get().min(lines.len().saturating_sub(rows.body() as usize));
+    offset.set(start);
+    let end = (start + rows.body() as usize).min(lines.len());
+    let foot = rows.foot().unwrap();
+    let note = format!("tab keys   ↑↓ scroll   {}–{end}/{}", start + 1, lines.len());
+    f.render_widget(Paragraph::new(note).style(Style::new().fg(t.accent)), foot);
+    hits.push((Rect { width: 8.min(foot.width), ..foot }, DialogHit::Key(KeyCode::Tab)));
+    f.render_widget(Paragraph::new(lines[start..end].to_vec()), Rect { height: rows.body(), ..rows.area });
+}
+
+fn help(f: &mut Frame, app: &App, area: Rect, t: &Theme, hits: &mut Vec<(Rect, DialogHit)>) {
+    let r = centered(area, 82, 20);
+    f.render_widget(Clear, r);
+    let block = modal_block("Keys", t);
+    let inner = block.inner(r);
+    f.render_widget(block, r);
+    let [left, right] = shortcuts(app);
     // On a short terminal the legend goes first, then the line above the
     // keys, then the one under the headings. Keys that still don't fit are
     // left out rather than drawn past the border.
@@ -3349,13 +3541,18 @@ fn help(f: &mut Frame, app: &App, area: Rect, t: &Theme) {
             f.render_widget(Paragraph::new(line), Rect { y, height: 1, ..*col });
         }
     }
-    if hidden > 0 {
-        border_note(f, r, false, &format!("▼ {hidden} more: make the window taller"), t);
+    if r.height >= 2 && r.width >= 16 {
+        let label = if hidden > 0 { format!("▼ tab guide · {hidden} more") } else { "▼ tab guide · states, permissions, cost".into() };
+        let text = format!(" {} ", trunc(&label, r.width as usize - 6));
+        let width = text.width() as u16;
+        let at = Rect { x: r.right() - width - 2, y: r.bottom() - 1, width, height: 1 };
+        f.render_widget(Paragraph::new(text).style(Style::new().fg(t.accent)), at);
+        hits.push((at, DialogHit::Key(crossterm::event::KeyCode::Tab)));
     }
     if legend {
         // Inset like the keys. Narrow, whole items go from the end, so none
         // is left as a bare mark.
-        let items = [("⠹", t.yellow, "working"), ("▲", t.red, "needs you"), ("✓", t.green, "done"), ("○", t.dim, "idle"), ("•", t.green, "unseen")];
+        let items = [("⠹", t.yellow, "working"), ("▲", t.red, "needs you"), ("✓", t.green, "done"), ("○", t.fg, "idle"), ("•", t.green, "unseen")];
         let room = inner.width.saturating_sub(4) as usize;
         let wide = |n: usize| items[..n].iter().map(|(m, _, w)| m.width() + 1 + w.width()).sum::<usize>() + 3 * n.saturating_sub(1);
         let n = (0..=items.len()).rev().find(|&n| wide(n) <= room).unwrap_or(0);
@@ -3799,7 +3996,7 @@ mod tests {
         assert!(row.contains("shift+enter  "), "{row:?}");
         // Keys that don't fit are counted on the border.
         let lines = dialog(keys, 80, 12);
-        assert!(lines.iter().any(|l| l.contains('╰') && l.contains("more: make the window taller")), "{lines:#?}");
+        assert!(lines.iter().any(|l| l.contains('╰') && l.contains("tab guide") && l.contains("more")), "{lines:#?}");
         assert!(!dialog(keys, 80, 40).iter().any(|l| l.contains("more:")));
         // Broadcast: narrow, the count of who gets it stays whole.
         for w in [30, 40, 50, 60, 80] {
@@ -4082,7 +4279,7 @@ mod tests {
         assert!(bottom.contains(" 2k tok · idle") && !bottom.contains('$'), "{bottom}");
         assert!(top.contains("2k tok") && !top.contains("$0"), "{top}");
         let (top, _, _) = rows(&mut app, 34);
-        assert!(top.contains("trix") && !top.contains("tok"), "goes before the clock when narrow: {top}");
+        assert!(top.contains("2k tok") && !top.contains(':'), "keep reported usage before the clock when narrow: {top}");
     }
 
     #[test]
@@ -4369,7 +4566,7 @@ mod tests {
         assert!(cards[0].0.width * 2 <= full_w + 2, "about half as wide");
         assert!(cards.windows(2).all(|w| w[1].0.y == w[0].0.y + 1), "one row each, no gaps");
         let row = |i: usize| mini.lines().nth(cards[i].0.y as usize).unwrap().to_string();
-        assert!(row(0).starts_with(" ▌1"), "focused: accent bar: {}", row(0));
+        assert!(row(0).starts_with(" ▶1"), "focused: accent bar: {}", row(0));
         assert!(row(1).starts_with(" ▌2"), "needs you: red bar: {}", row(1));
         assert!(row(3).starts_with("  4"), "nothing to say: no bar: {}", row(3));
         assert!(row(0).contains("1 ") && row(0).contains("web"));
@@ -4391,7 +4588,7 @@ mod tests {
         assert!(cards.iter().all(|(r, _)| r.height == 1 && r.width == SIDEBAR_ICONS_W - 1));
         let row = |i: usize| icons.lines().nth(cards[i].0.y as usize).unwrap().chars().take(SIDEBAR_ICONS_W as usize).collect::<String>();
         let (g, _) = glyph(&app, State::Blocked);
-        assert!(row(0).starts_with(" ▌ 1 "), "focused: accent bar: {}", row(0));
+        assert!(row(0).starts_with(" ▶ 1 "), "focused: accent bar: {}", row(0));
         assert_eq!(row(1).trim_end(), format!(" ▌ 2 {g}"), "needs you: red bar and its glyph, no dot");
         assert!(row(2).trim_end().ends_with('•'), "unseen work keeps its dot: {}", row(2));
         assert!(row(3).starts_with("   4 "), "nothing to say: no bar: {}", row(3));
@@ -4738,7 +4935,7 @@ mod tests {
         let cards = app.hits.cards.clone();
         assert!(cards.len() < 12 && cards.iter().all(|(r, _)| r.height == 3), "full cards, as many as fit: {cards:?}");
         assert_eq!(cards[0].1, 1);
-        assert!(top.contains(&format!("↓ {} more", 12 - cards.len())) && !top.contains("↑"), "{top}");
+        assert!(top.contains(&format!("↓ {} more · alt+c compact", 12 - cards.len())) && !top.contains("↑"), "{top}");
         // Focus the last: the list scrolls to it.
         app.focus = 11;
         let bottom = frame(&mut app);
@@ -4805,7 +5002,7 @@ mod tests {
         assert_eq!(tiles, [2, 4], "only the selected, in the list's order");
         assert!(screen.contains("✓ 2 selected ✕"), "the header counts them");
         assert!(screen.contains("2 of 4 · the selection"), "the grid says it's the selection");
-        let checked: Vec<&str> = screen.lines().filter(|l| l.starts_with(" ▌✓") || l.starts_with("  ✓")).collect();
+        let checked: Vec<&str> = screen.lines().filter(|l| l.starts_with(" ▶✓") || l.starts_with(" ▌✓") || l.starts_with("  ✓")).collect();
         assert_eq!(checked.len(), 2, "a check on each selected card: {checked:?}");
         assert!(checked[0].contains("claude-2") && checked[1].contains("shell-1"));
         // The ✕ is where it's drawn.
@@ -4814,7 +5011,7 @@ mod tests {
         assert_eq!(row.chars().nth(x as usize), Some('✕'));
         // The bottom bar says what the keys do to them.
         let bottom = screen.lines().last().unwrap();
-        assert!(bottom.contains("grid of 2") && bottom.contains("close 2"), "{bottom}");
+        assert!(bottom.contains("focus") && bottom.contains("close 2"), "{bottom}");
         // A dialog to close them, and their menu, say how many.
         app.modal = Some(Modal::ConfirmCloseMany(vec![2, 4], 0));
         let screen = grid_screen(&mut app, 140, 30);
@@ -4865,6 +5062,10 @@ mod tests {
             let text = grid_screen(&mut app, w, 24);
             assert!(app.hits.cards.is_empty(), "no sidebar for a 2x2 grid at {w}:\n{text}");
         }
+        let compact = grid_screen(&mut app, 120, 30);
+        assert!(app.hits.cards.is_empty() && compact.contains("alt+g  focus"), "{compact}");
+        assert_eq!(app.hits.panes.len(), 4);
+        assert!(app.hits.panes.iter().all(|(rect, _)| rect.width >= 55));
         let text = grid_screen(&mut app, 140, 40);
         assert_eq!(app.hits.cards.len(), 4, "the sidebar at 140:\n{text}");
         for a in &app.agents {
@@ -5116,7 +5317,7 @@ mod tests {
         assert_eq!(form(&app).1, 2, "a field's label focuses it");
         click_on(&mut app, "Worktree");
         assert_eq!((form(&app).1, form(&app).2), (4, true), "the worktree row is a switch");
-        click_on(&mut app, "isolated git worktree");
+        click_on(&mut app, "separate checkout");
         assert!(!form(&app).2, "and flips back");
         click_on(&mut app, "more ▸");
         let (kind, field, _, more) = form(&app);
@@ -5331,6 +5532,7 @@ mod tests {
         click_on(&mut app, " y  update");
         assert!(app.modal.is_none());
         assert_eq!(app.update_launched.as_deref(), Some("9.9.9"));
+        assert!(buf_text(&frame(&mut app)).contains("check installer"));
         assert!(app.toast.take().is_some_and(|t| t.text.contains("v9.9.9")));
 
         // Clicking "skip this version" hides the pill.
@@ -5382,10 +5584,86 @@ mod tests {
         std::fs::rename(&next, &exe).unwrap();
 
         let shown = buf_text(&frame(&mut app));
-        assert!(!shown.contains("↑ v9.9.9") && shown.contains("↻ restart for v9.9.9"), "{shown}");
-        click_on(&mut app, "↻ restart for v9.9.9");
+        assert!(!shown.contains("↑ v9.9.9") && shown.contains("↻ binary changed · quit for v9.9.9"), "{shown}");
+        click_on(&mut app, "↻ binary changed · quit for v9.9.9");
         assert!(matches!(app.modal, Some(Modal::ConfirmQuit(_))), "clicking restart opens quit confirm while agents live");
+        let warning = buf_text(&frame(&mut app));
+        assert!(warning.contains("Quit stops 1 running agent.") && warning.contains("Run `trix` again"), "{warning}");
+        press(&mut app, KeyCode::Enter);
+        assert!(!app.quit, "default to keeping the workspace open");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn launch_summary_tracks_the_folder_and_worktree_choice() {
+        for worktree in [false, true] {
+            let text = dialog(|app| {
+                app.open_new();
+                let Some(Modal::New(form)) = &mut app.modal else { unreachable!() };
+                form.kind = Kind::Claude;
+                form.dir = TextInput::new("/srv/atlas");
+                form.worktree = worktree;
+                form.name = TextInput::new("demo.lock");
+            }, 120, 30).join("\n");
+            for label in ["enter launch", "Auto may edit", "provider charges", "Trix installs via"] {
+                assert!(text.contains(label), "{text}");
+            }
+            if worktree {
+                assert!(text.contains("Separate worktree from /srv/atlas") && text.contains("separate checkout on trix/demo "), "{text}");
+            } else {
+                assert!(text.contains("Direct edits in /srv/atlas") && text.contains("same files"), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn guide_reaches_the_last_key_on_a_short_terminal() {
+        let mut app = clickable_app();
+        app.modal = Some(Modal::Help);
+        click_on(&mut app, "tab guide");
+        let guide = grid_screen(&mut app, 120, 30);
+        for label in ["PERMISSIONS", "Shift+Tab", "cache reads", "Needs you"] {
+            assert!(guide.contains(label), "{guide}");
+        }
+        app.handle(AppEvent::Key(KeyCode::End.into()));
+        let last = grid_screen(&mut app, 44, 10);
+        assert!(last.contains("quit · stops agents"), "{last}");
+        press(&mut app, KeyCode::Tab);
+        assert!(matches!(app.modal, Some(Modal::Help)));
+        for a in &app.agents { a.shutdown(); }
+    }
+
+    #[test]
+    fn project_context_distinguishes_saved_and_current_counts() {
+        let mut app = clickable_app();
+        app.start_dir = "/srv/current".into();
+        app.modal = Some(Modal::Projects {
+            items: vec![(crate::session::name().into(), Default::default(), None), ("docs".into(), "/srv/docs".into(), Some(3))],
+            sel: 1,
+        });
+        let screen = grid_screen(&mut app, 80, 16);
+        assert!(screen.contains("2 agents  /srv/current") && screen.contains("docs · 3 saved  /srv/docs"), "{screen}");
+        let Some(Modal::Projects { items, sel }) = &mut app.modal else { unreachable!() };
+        items.pop();
+        *sel = 0;
+        let screen = grid_screen(&mut app, 60, 12);
+        assert!(screen.contains("Projects group agents") && screen.contains("+ New project"), "{screen}");
+        for a in &app.agents { a.shutdown(); }
+    }
+
+    #[test]
+    fn grid_pages_and_focus_action_remain_visible_above_small_panes() {
+        let mut app = grid_app();
+        app.agents.push(crate::agent::test_agent(Kind::Claude));
+        for (w, h) in [(120, 30), (80, 18), (60, 12)] {
+            for (focus, page) in [(0, "page 1/2"), (4, "page 2/2")] {
+                app.focus = focus;
+                let screen = grid_screen(&mut app, w, h);
+                assert!(screen.lines().next().unwrap().contains(page), "{screen}");
+                assert!(screen.lines().last().unwrap().contains("alt+g  focus"), "{screen}");
+            }
+        }
+        for a in &app.agents { a.shutdown(); }
     }
 
     #[test]
@@ -5450,6 +5728,17 @@ mod tests {
             }
         }
         for a in &app.agents { a.shutdown(); }
+    }
+
+    #[test]
+    fn idle_labels_keep_contrast_on_shipped_sidebars() {
+        for (dir, _, text) in crate::theme::SHIPPED {
+            let theme = crate::theme::from_toml(text);
+            for bg in [theme.surface, theme.surface_hi] {
+                let ratio = contrast(state_color(&theme, State::Idle), bg);
+                assert!(ratio >= 4.5, "{dir} idle contrast {ratio:.2}");
+            }
+        }
     }
 
     #[test]

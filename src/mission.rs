@@ -439,6 +439,16 @@ fn valid_budget(usd: f64) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_start(goal: &str, agent: &str, budget: f64, parallel: usize) -> Result<String, String> {
+    let goal = message(goal, "goal")?;
+    provider(agent)?;
+    valid_budget(budget)?;
+    if !(1..=MAX_PARALLEL).contains(&parallel) {
+        return Err(format!("parallel must be 1–{MAX_PARALLEL}"));
+    }
+    Ok(goal)
+}
+
 pub fn folder(cwd: PathBuf) -> Result<PathBuf, String> {
     if crate::project::is_project(session::name()) { crate::project::root(session::name()) } else { Ok(cwd) }
 }
@@ -472,12 +482,7 @@ impl Board {
                 toml::to_string_pretty(&Workflow { task: m.tasks.iter().map(|t| t.step.clone()).collect() }).map_err(|e| e.to_string())
             }
             Op::Start { goal, agent, budget, parallel, cwd, workflow } => {
-                let goal = message(&goal, "goal")?;
-                provider(&agent)?;
-                valid_budget(budget)?;
-                if !(1..=MAX_PARALLEL).contains(&parallel) {
-                    return Err(format!("parallel must be 1–{MAX_PARALLEL}"));
-                }
+                let goal = validate_start(&goal, &agent, budget, parallel)?;
                 let root = folder(cwd)?;
                 if !root.is_absolute() {
                     return Err("expected an absolute folder".into());
@@ -910,6 +915,46 @@ prompt="Build B"
         app.pending_restore = None;
         app.missions = board();
         app
+    }
+
+    #[test]
+    fn review_precedes_planning_and_escape_preserves_the_goal() {
+        use crossterm::event::KeyCode as K;
+        let mut app = test_app();
+        app.missions.items.clear();
+        app.start_dir = "/srv/atlas".into();
+        app.open_missions();
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 20)).unwrap();
+        let mut draw = |app: &mut App| {
+            term.draw(|f| crate::ui::draw(f, app)).unwrap();
+            term.backend().buffer().content().iter().map(|cell| cell.symbol()).collect::<String>()
+        };
+        let form = draw(&mut app);
+        assert!(form.contains("Only new launches pause") && form.contains("Running work continues"), "{form}");
+        app.missions_key(K::Enter.into());
+        assert!(draw(&mut app).contains("goal must contain"));
+        app.handle(crate::app::AppEvent::Paste("Build a report".into()));
+        app.missions_key(K::Enter.into());
+        app.missions_key(K::Char('s').into());
+        let preview = draw(&mut app);
+        for label in ["Review mission", "Build a report", "/srv/atlas", "Planner", "2 workers", "$15", "exceed the budget", "s start planner"] {
+            assert!(preview.contains(label), "{label} missing in {preview}");
+        }
+        app.missions_key(K::Enter.into());
+        assert!(app.missions.items.is_empty());
+        app.missions_key(K::Esc.into());
+        assert!(draw(&mut app).contains("Build a report"));
+        app.handle(crate::app::AppEvent::Paste(" longer".repeat(220)));
+        app.missions_key(K::Enter.into());
+        let first = draw(&mut app);
+        assert!(first.contains("↓ more") && !first.contains("s start planner"));
+        app.missions_key(K::Char('s').into());
+        assert!(app.missions.items.is_empty());
+        for _ in 0..4 {
+            app.missions_key(K::PageDown.into());
+            draw(&mut app);
+        }
+        assert!(draw(&mut app).contains("s start planner"));
     }
 
     #[test]

@@ -115,6 +115,10 @@ pub(crate) fn path_in(dir: &Path, session: &str) -> PathBuf {
     if session == crate::session::DEFAULT { dir.join("workspace.json") } else { dir.join(format!("workspace-{session}.json")) }
 }
 
+pub fn saved_count(session: &str) -> Option<usize> {
+    load_from(&path_for(session)).map(|saved| saved.agents.len())
+}
+
 pub fn load() -> Option<Saved> {
     load_from(&path())
 }

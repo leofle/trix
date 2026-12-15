@@ -322,7 +322,7 @@ pub enum Modal {
     Preparing(String),
     CheckingDelete(Arc<crate::project::delete::Plan>),
     New(NewForm),
-    Projects { items: Vec<(String, PathBuf)>, sel: usize },
+    Projects { items: Vec<(String, PathBuf, Option<usize>)>, sel: usize },
     DeleteProject { plan: crate::project::delete::Plan, input: TextInput },
     NewProject { base: PathBuf, fields: [TextInput; 2], field: usize },
     Search(Search),
@@ -338,6 +338,7 @@ pub enum Modal {
     /// A fresh server found a saved workspace: bring it back?
     Restore(usize),
     Help,
+    Guide(std::cell::Cell<usize>),
     /// alt+$: what each model cost in a month (this one, or one before).
     Spend(SpendModal),
     Menu(Menu),
@@ -2747,7 +2748,7 @@ impl App {
     /// and so does a review with notes not sent yet, or a git step under way.
     fn close_view_modal(&mut self) {
         let close = match &self.modal {
-            Some(Modal::Help | Modal::Spend(_) | Modal::Menu(_) | Modal::Search(_) | Modal::Settings(_)) => true,
+            Some(Modal::Help | Modal::Guide(_) | Modal::Spend(_) | Modal::Menu(_) | Modal::Search(_) | Modal::Settings(_)) => true,
             Some(Modal::Missions(p)) => p.browsing(),
             Some(Modal::Review(r)) => r.notes.is_empty() && r.busy.is_none() && matches!(r.mode, crate::review::Mode::Browse),
             _ => false,
@@ -3144,6 +3145,11 @@ impl App {
                 let mut items = crate::project::list();
                 items.insert(0, (crate::session::DEFAULT.into(), PathBuf::new()));
                 let sel = items.iter().position(|(name, _)| name == crate::session::name()).unwrap_or(0);
+                // Snapshot counts once, without contacting other session servers.
+                let items = items.into_iter().map(|(name, path)| {
+                    let saved = if name == crate::session::name() { None } else { state::saved_count(&name) };
+                    (name, path, saved)
+                }).collect();
                 self.modal = Some(Modal::Projects { items, sel });
             }
             Action::Jump => self.focus_number(n + 1),
@@ -3961,7 +3967,22 @@ impl App {
             }
             // Handled above.
             Modal::Menu(_) | Modal::Settings(_) | Modal::Review(_) => {}
+            Modal::Help if matches!(k.code, KeyCode::Tab | KeyCode::Down | KeyCode::PageDown) => {
+                self.modal = Some(Modal::Guide(Default::default()));
+            }
             Modal::Help => self.modal = None,
+            Modal::Guide(offset) => match k.code {
+                KeyCode::Tab | KeyCode::BackTab => self.modal = Some(Modal::Help),
+                KeyCode::Up => offset.set(offset.get().saturating_sub(1)),
+                KeyCode::Down => offset.set(offset.get().saturating_add(1)),
+                KeyCode::Home => offset.set(0),
+                KeyCode::End => offset.set(usize::MAX),
+                KeyCode::PageUp | KeyCode::PageDown => {
+                    let step = self.hits.area.height.saturating_sub(6).clamp(1, 18) as usize;
+                    offset.set(if k.code == KeyCode::PageUp { offset.get().saturating_sub(step) } else { offset.get().saturating_add(step) });
+                }
+                _ => {}
+            },
             Modal::Spend(s) => match k.code {
                 KeyCode::Left | KeyCode::Char('h') => s.step_prev(&crate::ledger::dir(), crate::ledger::Ym::now()),
                 // Not past this month: there's nothing there yet.
@@ -4654,7 +4675,10 @@ impl App {
                     if self.available_update().is_some() {
                         self.open_update();
                     } else if self.restart_for_update().is_some() {
-                        self.run(Action::Quit, 0);
+                        // A changed executable needs a manual relaunch. Show
+                        // the effect even in an empty workspace.
+                        self.modal = Some(Modal::ConfirmQuit(1));
+                        self.dialog_hidden.set(true);
                     }
                     self.dirty = true;
                     return;
@@ -5020,7 +5044,7 @@ fn in_parallel<T: Sync, R: Send>(items: &[T], at_once: usize, f: impl Fn(&T) -> 
 
 /// A slug that is also a safe folder and branch name: no `.` or `..`, no
 /// leading or trailing dot, no `..` inside, no `.lock` ending.
-fn worktree_name(slug: &str) -> String {
+pub(crate) fn worktree_name(slug: &str) -> String {
     let mut out = String::new();
     for c in slug.chars() {
         if !(c == '.' && out.ends_with('.')) {
@@ -7973,7 +7997,7 @@ mod tests {
             term.backend().buffer().content().iter().map(|cell|cell.symbol()).collect::<String>()
         };
         let screen=draw(&mut app,100,30);
-        assert!(screen.contains("Build a dashboard") && screen.contains("enter start planner"));
+        assert!(screen.contains("Build a dashboard") && screen.contains("enter review"));
         draw(&mut app,35,11);
         assert!(app.dialog_hidden.get());
         hit(&mut app,KeyCode::Enter,KeyModifiers::NONE);
