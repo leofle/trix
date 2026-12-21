@@ -2127,7 +2127,7 @@ impl App {
         // Attached and their screens rebuilt all at once: each can be
         // megabytes of output to read.
         let tx = &self.tx;
-        let attached = in_parallel(&wanted, replay_threads(), |(id, path)| {
+        let attached = in_parallel(&wanted, terminal_threads(), |(id, path)| {
             crate::holder::attach(path).map(|att| {
                 if theirs(&att.hello) || !att.hello.compatible() { Back::Skipped(att.hello) } else { Back::Replayed(Box::new(crate::agent::Replayed::new(*id, att, tx.clone()))) }
             })
@@ -2809,7 +2809,6 @@ impl App {
             AppEvent::Key(k) => {
                 if k.kind != KeyEventKind::Release {
                     self.on_key(k);
-                    self.dirty = true;
                 }
             }
             AppEvent::Mouse(m) => self.on_mouse(m),
@@ -3322,16 +3321,19 @@ impl App {
 
     fn on_key(&mut self, k: KeyEvent) {
         if self.modal.is_some() {
+            self.dirty = true;
             self.modal_key(k);
             return;
         }
         if let Some((action, n)) = self.config.keys.lookup(&k) {
+            self.dirty = true;
             self.run(action, n);
             return;
         }
 
         let Some(a) = self.agents.get_mut(self.focus) else {
             if k.code == KeyCode::Enter || k.code == KeyCode::Char('n') {
+                self.dirty = true;
                 self.open_new();
             }
             return;
@@ -3342,12 +3344,14 @@ impl App {
             let mut t = a.term.lock();
             if !t.mode().contains(TermMode::ALT_SCREEN) {
                 t.scroll_display(if k.code == KeyCode::PageUp { Scroll::PageUp } else { Scroll::PageDown });
+                self.dirty = true;
                 return;
             }
         }
 
         if a.state == State::Exited {
             if k.code == KeyCode::Enter {
+                self.dirty = true;
                 let i = self.focus;
                 self.restart(i);
             }
@@ -3359,8 +3363,14 @@ impl App {
         }
         let bytes = {
             let mut t = a.term.lock();
-            t.scroll_display(Scroll::Bottom);
-            t.selection = None;
+            // An unchanged frame here makes the echo wait for the next one.
+            // Only leaving scrollback or clearing a selection needs a paint
+            // before the agent's Output event (it may never echo this key).
+            if t.grid().display_offset() != 0 || t.selection.is_some() {
+                t.scroll_display(Scroll::Bottom);
+                t.selection = None;
+                self.dirty = true;
+            }
             input::encode_key(&k, *t.mode())
         };
         a.user_input(bytes);
@@ -4307,13 +4317,20 @@ impl App {
         let terms: Vec<_> = self.agents.iter().map(|a| (a.id, a.term.clone())).collect();
         let tx = self.tx.clone();
         if let Err(e) = std::thread::Builder::new().name("trix-search".into()).spawn(move || {
+            // Scan independent histories concurrently, but keep the pane
+            // order even when a later pane finishes first.
+            let scans = in_parallel(&terms, terminal_threads().min(4), |(id, term)| {
+                if token.strong_count() == 0 {
+                    return Vec::new();
+                }
+                search::search_term(&term.lock(), *id, &query, search::PER_AGENT)
+            });
+            if token.strong_count() == 0 {
+                return;
+            }
             let mut hits = Vec::new();
             let (mut agents, mut capped) = (0, false);
-            for (id, term) in terms {
-                if token.strong_count() == 0 {
-                    return;
-                }
-                let found = search::search_term(&term.lock(), id, &query, search::PER_AGENT);
+            for found in scans {
                 agents += usize::from(!found.is_empty());
                 capped |= found.len() >= search::PER_AGENT;
                 hits.extend(found);
@@ -5064,14 +5081,13 @@ fn launch_all(exe: &Path, planned: &[Option<&crate::agent::Planned>]) -> Vec<cra
     in_parallel(planned, AT_ONCE, |p| p.and_then(|p| p.launch(exe)))
 }
 
-/// Threads for rebuilding screens from what holders kept: that's parsing,
-/// so as many as there are cores, up to 8.
-fn replay_threads() -> usize {
+/// CPU-bound terminal work (replaying output and searching history).
+fn terminal_threads() -> usize {
     std::thread::available_parallelism().map_or(4, |n| n.get().min(8))
 }
 
-/// `f` for each item, on up to `at_once` threads of their own. Its
-/// answers, in the items' order. One item, or none, takes no thread.
+/// `f` for each item on up to `at_once` threads including this one.
+/// Answers in the items' order.
 fn in_parallel<T: Sync, R: Send>(items: &[T], at_once: usize, f: impl Fn(&T) -> R + Sync) -> Vec<R> {
     if items.len() <= 1 || at_once <= 1 {
         return items.iter().map(f).collect();
@@ -5079,13 +5095,18 @@ fn in_parallel<T: Sync, R: Send>(items: &[T], at_once: usize, f: impl Fn(&T) -> 
     let next = std::sync::atomic::AtomicUsize::new(0);
     let answers: Vec<Mutex<Option<R>>> = items.iter().map(|_| Mutex::new(None)).collect();
     std::thread::scope(|s| {
-        for _ in 0..at_once.min(items.len()) {
-            s.spawn(|| loop {
-                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let Some(item) = items.get(i) else { break };
-                *answers[i].lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(f(item));
-            });
+        let work = || loop {
+            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some(item) = items.get(i) else { break };
+            *answers[i].lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(f(item));
+        };
+        for _ in 1..at_once.min(items.len()) {
+            // If a thread can't start, the others still finish the queue.
+            if std::thread::Builder::new().spawn_scoped(s, work).is_err() {
+                break;
+            }
         }
+        work();
     });
     answers.into_iter().map(|a| a.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner).expect("every item answered")).collect()
 }
@@ -8276,6 +8297,58 @@ mod tests {
             assert_eq!(a.size, (111, 31));
             a.shutdown();
         }
+    }
+
+    #[test]
+    fn typing_waits_for_output_unless_it_changes_the_view() {
+        let mut app = menu_app();
+        let key = || AppEvent::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        app.dirty = false;
+        app.handle(key());
+        assert!(!app.dirty, "nothing to draw before the echo");
+        app.handle(AppEvent::Output(1));
+        app.handle(key());
+        assert!(app.dirty, "another key must not swallow a pending redraw");
+
+        app.dirty = false;
+        let term = app.agents[0].term.clone();
+        term.lock().selection = Some(Selection::new(SelectionType::Simple, Point::default(), Side::Left));
+        app.handle(key());
+        assert!(app.dirty && term.lock().selection.is_none());
+
+        let mut p: alacritty_terminal::vte::ansi::Processor = alacritty_terminal::vte::ansi::Processor::new();
+        p.advance(&mut *term.lock(), &b"line\r\n".repeat(40));
+        app.dirty = false;
+        app.handle(AppEvent::Key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::SHIFT)));
+        assert!(app.dirty && term.lock().grid().display_offset() > 0);
+        app.dirty = false;
+        app.handle(key());
+        assert!(app.dirty && term.lock().grid().display_offset() == 0);
+
+        app.modal = Some(Modal::Rename(1, TextInput::new("")));
+        app.dirty = false;
+        app.handle(key());
+        assert!(app.dirty && matches!(&app.modal, Some(Modal::Rename(_, t)) if t.text == "x"));
+    }
+
+    #[test]
+    fn search_keeps_pane_order_and_caps_each_history_separately() {
+        let mut app = menu_app();
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.tx = tx;
+        app.agents.reverse();
+        let mut p: alacritty_terminal::vte::ansi::Processor = alacritty_terminal::vte::ansi::Processor::new();
+        p.advance(&mut *app.agents[0].term.lock(), &b"hit\r\n".repeat(search::PER_AGENT + 1));
+        p.advance(&mut *app.agents[1].term.lock(), b"hit last");
+        app.modal = Some(Modal::Search(Search { input: TextInput::new("hit"), ..Default::default() }));
+        app.refresh_search();
+        app.handle(rx.recv_timeout(Duration::from_secs(3)).unwrap());
+        let Some(Modal::Search(s)) = &app.modal else { panic!() };
+        assert!(s.pending.is_none() && s.capped);
+        assert_eq!(s.agents, 2);
+        assert_eq!(s.hits.len(), search::PER_AGENT + 1);
+        assert!(s.hits[..search::PER_AGENT].iter().all(|h| h.agent == 2));
+        assert_eq!(s.hits.last().unwrap().agent, 1);
     }
 
     #[test]
