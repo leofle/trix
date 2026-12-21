@@ -1643,6 +1643,18 @@ fn render_term(buf: &mut Buffer, area: Rect, a: &Agent, t: &Theme, palette: Opti
             continue;
         }
         let cell = ind.cell;
+        // draw starts each pane with its default colors and blank cells.
+        // Plain text needs just the glyph, and empty space is already right.
+        if sel.is_none() && cell.flags.is_empty() && cell.extra.is_none()
+            && cell.fg == AColor::Named(NamedColor::Foreground) && cell.bg == AColor::Named(NamedColor::Background)
+        {
+            if !matches!(cell.c, ' ' | '\0' | '\t')
+                && let Some(bc) = buf.cell_mut((area.x + col as u16, area.y + row as u16))
+            {
+                bc.set_char(cell.c);
+            }
+            continue;
+        }
         if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
             continue;
         }
@@ -5440,6 +5452,41 @@ mod tests {
         assert_eq!(trunc_start("~/a/b", 10), "~/a/b");
         assert_eq!(trunc_start("~/projects/trix", 8), "…ts/trix");
         assert_eq!(trunc_start("abc", 0), "");
+    }
+
+    #[test]
+    fn plain_pane_text_keeps_marks_styled_spaces_and_selection() {
+        use alacritty_terminal::index::Side;
+        use alacritty_terminal::selection::{Selection, SelectionType};
+
+        let mut app = clickable_app();
+        app.theme_source = ThemeSource::File("/x/colors.toml".into());
+        let mut screen = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 32)).unwrap();
+        screen.draw(|f| draw(f, &mut app)).unwrap();
+        let term = app.agents[0].term.clone();
+        let mut p: alacritty_terminal::vte::ansi::Processor = alacritty_terminal::vte::ansi::Processor::new();
+        p.advance(&mut *term.lock(), "abc e\u{301}\x1b[41m \x1b[0m".as_bytes());
+        screen.draw(|f| draw(f, &mut app)).unwrap();
+        let b = screen.backend().buffer();
+        let (x, y) = spot(b, "abc ");
+        assert_eq!(b[(x + 4, y)].symbol(), "e\u{301}");
+        assert_eq!(b[(x + 5, y)].bg, app.theme.ansi[1]);
+
+        let mut sel = Selection::new(SelectionType::Simple, Point::default(), Side::Left);
+        sel.update(Point::new(Line(0), Column(3)), Side::Right);
+        term.lock().selection = Some(sel);
+        screen.draw(|f| draw(f, &mut app)).unwrap();
+        for col in x..=x + 3 {
+            assert_eq!(screen.backend().buffer()[(col, y)].bg, app.theme.selection);
+        }
+
+        term.lock().selection = None;
+        p.advance(&mut *term.lock(), b"\r\x1b[2K");
+        screen.draw(|f| draw(f, &mut app)).unwrap();
+        for col in x..=x + 5 {
+            let cell = &screen.backend().buffer()[(col, y)];
+            assert_eq!((cell.symbol(), cell.fg, cell.bg), (" ", app.theme.fg, app.theme.bg));
+        }
     }
 
     #[test]

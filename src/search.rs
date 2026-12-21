@@ -54,14 +54,6 @@ fn find_folded(hay: &[char], needle: &[char]) -> Option<usize> {
     (0..=hay.len() - needle.len()).find(|&i| hay[i] == first && hay[i + 1..i + needle.len()] == *rest)
 }
 
-/// Where `needle` first occurs in `hay`, in chars.
-fn find(hay: &[char], needle: &[char], exact: bool) -> Option<usize> {
-    if needle.is_empty() || needle.len() > hay.len() {
-        return None;
-    }
-    (0..=hay.len() - needle.len()).find(|&i| hay[i..i + needle.len()].iter().zip(needle).all(|(&h, &n)| fold(h, exact) == fold(n, exact)))
-}
-
 /// One logical line: its characters and the cell each one sits in.
 struct Logical {
     chars: Vec<char>,
@@ -70,13 +62,14 @@ struct Logical {
 
 impl Logical {
     fn text(&self) -> String {
-        self.chars.iter().collect::<String>().trim_end().to_string()
+        let mut text: String = self.chars.iter().collect();
+        text.truncate(text.trim_end().len());
+        text
     }
 }
 
-/// The logical line that ends on row `last`, walking up through the rows it
-/// wrapped from. Returns it and its first row.
-fn logical_ending_at<T>(term: &Term<T>, last: i32) -> (Logical, i32) {
+/// Walk back over soft wraps to the start of this logical line.
+fn first_row<T>(term: &Term<T>, last: i32) -> i32 {
     let grid = term.grid();
     let top = -(grid.history_size() as i32);
     let cols = grid.columns();
@@ -84,20 +77,30 @@ fn logical_ending_at<T>(term: &Term<T>, last: i32) -> (Logical, i32) {
     while first > top && grid[Line(first - 1)][Column(cols - 1)].flags.contains(Flags::WRAPLINE) {
         first -= 1;
     }
-    let mut l = Logical { chars: Vec::new(), points: Vec::new() };
-    for row in first..=last {
+    first
+}
+
+/// Search, links and read all see one character per non-spacer cell.
+/// Padding at the end can be skipped unless it might be part of a match.
+fn cells<T>(term: &Term<T>, first: i32, last: i32, padding: bool) -> impl Iterator<Item = (char, Point)> {
+    let grid = term.grid();
+    (first..=last).flat_map(move |row| {
         let r = &grid[Line(row)];
-        for c in 0..cols {
-            let cell = &r[Column(c)];
+        let len = if padding || row < last { grid.columns() } else { r.line_length().0 };
+        r[..Column(len)].iter().enumerate().filter_map(move |(col, cell)| {
             if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
-                continue;
+                return None;
             }
             let ch = if cell.c == '\0' || cell.c == '\t' { ' ' } else { cell.c };
-            l.chars.push(ch);
-            l.points.push(Point::new(Line(row), Column(c)));
-        }
-    }
-    (l, first)
+            Some((ch, Point::new(Line(row), Column(col))))
+        })
+    })
+}
+
+fn logical_ending_at<T>(term: &Term<T>, last: i32) -> Logical {
+    let first = first_row(term, last);
+    let (chars, points) = cells(term, first, last, true).unzip();
+    Logical { chars, points }
 }
 
 /// A Ctrl+click follows an OSC 8 target in preference to its visible label.
@@ -118,7 +121,7 @@ pub fn link_at<T>(term: &Term<T>, mut p: Point) -> Option<String> {
         return web_url(link.uri()).then(|| link.uri().to_owned());
     }
 
-    let (line, _) = logical_ending_at(term, term.line_search_right(p).line.0);
+    let line = logical_ending_at(term, term.line_search_right(p).line.0);
     let at = line.points.iter().position(|&point| point == p)?;
     let boundary = |c: &char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '`' | '│');
     let left = line.chars[..at].iter().rposition(boundary).map_or(0, |i| i + 1);
@@ -165,8 +168,12 @@ pub fn tail<T>(term: &Term<T>, n: usize) -> Vec<String> {
     let mut last = grid.screen_lines() as i32 - 1;
     let mut out = Vec::new();
     while last >= top && out.len() < n {
-        let (line, first) = logical_ending_at(term, last);
-        let text = line.text();
+        let first = first_row(term, last);
+        // read only needs the text. Avoid allocating a map of every cell
+        // and an intermediate character buffer while holding the pane lock.
+        let mut text = String::with_capacity(grid.columns());
+        text.extend(cells(term, first, last, false).map(|(ch, _)| ch));
+        text.truncate(text.trim_end().len());
         if !(out.is_empty() && text.is_empty()) {
             out.push(text);
         }
@@ -178,18 +185,13 @@ pub fn tail<T>(term: &Term<T>, n: usize) -> Vec<String> {
 
 /// Every matching line in one terminal, newest first, at most `limit`.
 pub fn search_term<T>(term: &Term<T>, agent: u32, query: &str, limit: usize) -> Vec<Hit> {
-    let needle: Vec<char> = query.chars().collect();
-    if needle.iter().all(|c| c.is_whitespace()) {
+    if query.trim().is_empty() {
         return Vec::new();
     }
     let exact = exact(query);
-    // Rows are scanned without their blank ends, so check them for the query
-    // without its trailing blanks: never a miss, and the exact `find` on the
-    // full line below still decides.
-    let mut folded: Vec<char> = needle.iter().map(|&c| fold(c, exact)).collect();
-    while folded.last().is_some_and(|c| c.is_whitespace()) {
-        folded.pop();
-    }
+    let needle: Vec<char> = query.chars().map(|c| fold(c, exact)).collect();
+    // Only a final space can match the blank cells past line_length.
+    let padding = query.ends_with(' ');
     let grid = term.grid();
     let history = grid.history_size();
     let bottom = grid.screen_lines() as i32 - 1;
@@ -202,39 +204,28 @@ pub fn search_term<T>(term: &Term<T>, agent: u32, query: &str, limit: usize) -> 
     // Walk up one logical line at a time, from the bottom of the screen.
     let mut last = bottom;
     while last >= top && hits.len() < limit {
-        let mut first = last;
-        while first > top && grid[Line(first - 1)][Column(cols - 1)].flags.contains(Flags::WRAPLINE) {
-            first -= 1;
-        }
+        let first = first_row(term, last);
         hay.clear();
-        for row in first..=last {
-            let r = &grid[Line(row)];
-            // The blank end of a row holds nothing `folded` can match.
-            let len = if row < last { cols } else { r.line_length().0 };
-            for c in 0..len {
-                let cell = &r[Column(c)];
-                if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
-                    continue;
-                }
-                let ch = if cell.c == '\0' || cell.c == '\t' { ' ' } else { cell.c };
-                hay.push(fold(ch, exact));
+        hay.extend(cells(term, first, last, padding).map(|(ch, _)| fold(ch, exact)));
+        if let Some(at) = find_folded(&hay, &needle) {
+            // The folded match already gives the character offsets. Map
+            // just its endpoints back to cells while collecting the text.
+            let (mut start, mut end) = (Point::default(), Point::default());
+            let mut text = String::with_capacity(hay.len());
+            for (i, (ch, point)) in cells(term, first, last, padding).enumerate() {
+                if i == at { start = point; }
+                if i == at + needle.len() - 1 { end = point; }
+                text.push(ch);
             }
-        }
-        if find_folded(&hay, &folded).is_none() {
-            last = first - 1;
-            continue;
-        }
-        let (line, first) = logical_ending_at(term, last);
-        if let Some(at) = find(&line.chars, &needle, exact) {
-            let end = at + needle.len() - 1;
+            text.truncate(text.trim_end().len());
             hits.push(Hit {
                 agent,
-                start: line.points[at],
-                end: line.points[end],
-                text: line.text(),
+                start,
+                end,
+                text,
                 at,
                 len: needle.len(),
-                from_bottom: (bottom - line.points[end].line.0) as usize,
+                from_bottom: (bottom - end.line.0) as usize,
                 history,
             });
         }
@@ -258,7 +249,7 @@ pub fn relocate<T>(term: &Term<T>, hit: &Hit, query: &str) -> Option<Hit> {
     // The scrollback can shrink too (cleared, or reflowed by a resize), which
     // moves the guess down, possibly past the last line.
     if guess.start.line.0 >= top && guess.end.line.0 <= bottom {
-        let (line, _) = logical_ending_at(term, guess.end.line.0);
+        let line = logical_ending_at(term, guess.end.line.0);
         if line.text() == hit.text && line.points.get(hit.at) == Some(&guess.start) {
             return Some(Hit { from_bottom: (bottom - guess.end.line.0) as usize, ..guess });
         }
@@ -393,6 +384,19 @@ mod tests {
     }
 
     #[test]
+    fn read_and_search_agree_on_wrapped_wide_text_and_padding() {
+        // One cell left before the wide character: a spacer, then a wrap.
+        let t = term(6, 6, "12345猫Éa\n\nfooXfoo\n");
+        assert_eq!(tail(&t, 3), ["12345猫Éa", "", "fooXfoo"]);
+        let h = &search_term(&t, 1, "5猫éa  ", 1)[0];
+        assert_eq!((h.text.as_str(), h.at, h.len), ("12345猫Éa", 4, 6));
+        assert_eq!(h.start, Point::new(Line(0), Column(4)));
+        assert_eq!(h.end, Point::new(Line(1), Column(5)));
+        assert!(search_term(&t, 1, "5猫éa   ", 1).is_empty());
+        assert_eq!(search_term(&t, 1, "foo ", 1)[0].at, 4, "the first foo lacks a space");
+    }
+
+    #[test]
     fn finds_lines_newest_first() {
         let t = term(40, 5, "error one\nfine\nERROR two\nok\nerror three\n");
         assert_eq!(texts(&search_term(&t, 1, "error", 10)), ["error three", "ERROR two", "error one"]);
@@ -479,7 +483,7 @@ mod tests {
         let now = relocate(&t, &hit, "target").unwrap();
         assert_eq!(now.text, "target here");
         assert!(now.start.line.0 < hit.start.line.0, "it moved up into the scrollback");
-        let (line, _) = logical_ending_at(&t, now.end.line.0);
+        let line = logical_ending_at(&t, now.end.line.0);
         assert_eq!(line.text(), "target here");
     }
 
@@ -493,7 +497,7 @@ mod tests {
         // History is full now, so the size stays put while lines move.
         feed(&mut t, "a\nb\nc\n");
         let now = relocate(&t, &hit, "needle").unwrap();
-        let (line, _) = logical_ending_at(&t, now.end.line.0);
+        let line = logical_ending_at(&t, now.end.line.0);
         assert_eq!(line.text(), "needle");
         // Pushed out entirely: gone.
         let out: String = (0..60).map(|i| format!("y{i}\n")).collect();

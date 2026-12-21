@@ -948,6 +948,7 @@ const SCENARIOS: &[Scenario] = &[
     Scenario { name: "flood", rounds: 10, linux: false, run: flood },
     Scenario { name: "tui", rounds: 10, linux: false, run: tui },
     Scenario { name: "scrollback", rounds: 8, linux: false, run: scrollback },
+    Scenario { name: "read", rounds: 8, linux: false, run: read_history },
     Scenario { name: "memory", rounds: 5, linux: true, run: memory },
     Scenario { name: "cli", rounds: 8, linux: false, run: cli },
     Scenario { name: "cpu-0", rounds: 5, linux: true, run: |t, g| cpu(t, g, 0, "idle", true) },
@@ -1269,6 +1270,21 @@ fn memory(trix: &Path, got: &mut Got) {
     let held: Vec<f64> = sb.holders().into_iter().map(rss).collect();
     add(got, "memory: one holder, full (MB)", held.iter().sum::<f64>() / held.len() as f64);
     drop(t);
+}
+
+/// A large read holds the terminal lock while the server extracts the lines.
+fn read_history(trix: &Path, got: &mut Got) {
+    let mut sb = Sandbox::new(trix);
+    sb.start();
+    let w = sb.work();
+    sb.agents(1, "fill 12000", |_| w.clone());
+    for _ in 0..25 {
+        let at = Instant::now();
+        let text = sb.trix(&["read", "a1", "-n", "6000"]);
+        add(got, "cli: read -n 6000 (ms)", ms(at.elapsed()));
+        assert!(text.contains("ok. 6002 passed") && text.contains("ok. 11998 passed") && text.contains(END));
+        assert_eq!(text.lines().count(), 6000);
+    }
 }
 
 /// Commands from a shell, with 8 agents running.
